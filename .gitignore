@@ -1,0 +1,10 @@
+# Binaries
+null-agent
+null-agent-*
+*.exe
+
+# Local agent state: NEVER commit credentials or enrolled identity.
+config.json
+credentials.json
+update_pubkey.b64
+.null-agent/
