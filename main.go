@@ -44,7 +44,7 @@ The device token returned at enrollment is stored in credentials.json
 (0600) and is never printed or logged.
 
 Job allowlist: patch_scan, inventory_refresh, config_apply, patch_deploy,
-vuln_scan, misconfig_scan, restart, shutdown. Anything else is rejected, never executed.
+app_deploy, diagnostics, vuln_scan, misconfig_scan, restart, shutdown. Anything else is rejected, never executed.
 restart/shutdown additionally require --allow-power-actions.
 `
 

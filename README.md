@@ -24,7 +24,8 @@ scan result is a valid honest result. NULL branding only, never NEXUS.
 ## Job allowlist (hard rule)
 
 Only these types ever execute: `patch_scan`, `inventory_refresh`,
-`config_apply`, `patch_deploy`, `vuln_scan`, `restart`, `shutdown`.
+`config_apply`, `patch_deploy`, `app_deploy`, `diagnostics`,
+`vuln_scan`, `misconfig_scan`, `restart`, `shutdown`.
 Any other type, any payload key outside the type's shape, any string
 value containing shell metacharacters (`; & | $ \` ' " < > ( ) { } * ? ~ # !`
 or control characters), an expired job, or a non-UUID id is **rejected**
@@ -66,10 +67,27 @@ lists, never through a shell.
 - **restart / shutdown**: queue the OS restart/shutdown. They require
   the `--allow-power-actions` flag; without it the job is `rejected`,
   so a stray job can never reboot a machine during testing.
-- **config_apply**: accepted and shape-validated, but not implemented:
-  reported `failed` with `config_apply not yet implemented in agent`
-  rather than pretending configuration was applied. The server has no
-  result handler for this type yet.
+- **config_apply**: applies the allowlisted settings
+  (`unattended_upgrades`, `ssh_password_authentication`,
+  `ssh_permit_root_login`, `screen_lock_timeout_seconds`,
+  `firewall_enabled`, `ip_forwarding`) through real OS primitives and
+  verifies each one by reading the state back. A setting the host has
+  no primitive for (e.g. firewall/screen lock on Linux) is reported
+  `failed` with an honest reason, never as applied. Output
+  `{"results": [{setting, applied, verified, detail}]}`.
+- **app_deploy**: installs the application package named in the payload
+  via the OS package manager (`apt-get`/`dnf` on Linux, `brew install`
+  on macOS) and verifies the installed version afterwards. Output
+  `{"app_package_id": str, "package": str, "status": "installed" |
+  "failed", "installed_version"?: str, "detail"?: str}`. A payload with
+  only `app_package_id` and no package name is reported `failed` and
+  installs nothing. Windows cannot install from this payload (it
+  needs the installer file) and reports `failed` with that detail.
+- **diagnostics**: gathers the real local facts the agent already
+  collects for inventory (OS, hardware, network, software, services)
+  and returns them as the job output. It runs no commands beyond what
+  inventory collection already does. Output includes
+  `software_count` and `service_count` plus the full lists.
 
 ## Build
 
@@ -151,7 +169,8 @@ other host is refused.
 - macOS (`softwareupdate`, `brew`) and Windows (UpdateSearcher COM,
   `wmic`, `sc query`) paths are implemented but **untested on real
   macOS/Windows hosts**; only their parsers have unit tests (fixtures).
-- `config_apply` is not implemented (by design, reported honestly).
+  The same applies to the macOS/Windows `config_apply` primitives
+  (socketfilterfw, defaults, netsh, registry).
 - No installer / service unit yet (systemd, launchd, Windows Service):
   the agent runs in the foreground today.
 - Update install replaces the running binary and exits; a supervisor
