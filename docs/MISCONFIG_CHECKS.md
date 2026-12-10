@@ -58,10 +58,12 @@ still a stub and reports failure honestly.
 ## Deploy mapping (server side)
 
 `app/services/misconfig_service.py` maps these check ids to
-`config_apply` settings. The agent does not implement `config_apply`
-yet, so a queued deploy job will be reported `failed` by the agent
-until that lands; the API says so in its response. Mapped checks:
+`config_apply` settings. The agent implements `config_apply` for the
+allowlisted settings (see `internal/jobs/configapply.go`): it applies
+each setting and verifies it by reading the state back, and only a
+verification scan can mark the finding verified. Mapped checks:
 `linux-ssh-password-auth`, `linux-ssh-root-login`,
-`linux-unattended-upgrades-off`, `win-firewall-disabled`,
-`win-ntlm-v1-allowed`, `win-usb-storage-enabled`,
-`win-kerberos-weak-encryption`, `win-smbv1-enabled`.
+`linux-unattended-upgrades-off`, `win-firewall-disabled`. Checks with
+no allowlisted primitive (`win-ntlm-v1-allowed`,
+`win-usb-storage-enabled`, `win-kerberos-weak-encryption`,
+`win-smbv1-enabled`) have no mapping and deploy returns 400.
