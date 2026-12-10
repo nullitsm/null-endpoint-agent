@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"encoding/json"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -23,10 +24,16 @@ func job(jobType, payload string) *client.Job {
 }
 
 func TestValidateAllowlistedTypes(t *testing.T) {
-	for _, typ := range []string{"patch_scan", "inventory_refresh", "config_apply", "patch_deploy", "vuln_scan", "restart", "shutdown"} {
+	for _, typ := range []string{"patch_scan", "inventory_refresh", "config_apply", "patch_deploy", "app_deploy", "diagnostics", "vuln_scan", "misconfig_scan", "restart", "shutdown"} {
 		payload := "{}"
 		if typ == "patch_deploy" {
 			payload = `{"patch_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}`
+		}
+		if typ == "app_deploy" {
+			payload = `{"package":"curl"}`
+		}
+		if typ == "config_apply" {
+			payload = `{"settings":{"ip_forwarding":false}}`
 		}
 		if err := Validate(job(typ, payload)); err != nil {
 			t.Errorf("type %q should validate: %v", typ, err)
@@ -136,14 +143,31 @@ func TestExecuteRejectsUnknownTypeWithoutRunning(t *testing.T) {
 	}
 }
 
-func TestExecuteConfigApplyReportsFailedNotImplemented(t *testing.T) {
+func TestExecuteConfigApplyRejectsUnallowlistedSetting(t *testing.T) {
 	ex := &Executor{Hostname: "test-host"}
 	res := ex.Execute(context.Background(), job("config_apply", `{"settings":{"foo":"bar"}}`))
+	if res.Status != "rejected" {
+		t.Fatalf("expected rejected, got %s", res.Status)
+	}
+	if !strings.Contains(res.Error, "not allowlisted") {
+		t.Fatalf("expected 'not allowlisted' error, got %q", res.Error)
+	}
+}
+
+func TestExecuteConfigApplyFailsHonestlyWhenUnsupported(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("firewall is unsupported on linux only")
+	}
+	ex := &Executor{Hostname: "test-host"}
+	res := ex.Execute(context.Background(), job("config_apply", `{"settings":{"firewall_enabled":true}}`))
 	if res.Status != "failed" {
 		t.Fatalf("expected failed, got %s", res.Status)
 	}
-	if !strings.Contains(res.Error, "not yet implemented") {
-		t.Fatalf("expected 'not yet implemented' error, got %q", res.Error)
+	if res.Output == nil {
+		t.Fatal("expected the per-setting results to be attached to the failure")
+	}
+	if !strings.Contains(res.Error, "firewall_enabled") {
+		t.Fatalf("expected the error to name the setting, got %q", res.Error)
 	}
 }
 

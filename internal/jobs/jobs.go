@@ -27,6 +27,8 @@ var AllowedTypes = map[string]bool{
 	"inventory_refresh": true,
 	"config_apply":      true,
 	"patch_deploy":      true,
+	"app_deploy":        true,
+	"diagnostics":       true,
 	"vuln_scan":         true,
 	"misconfig_scan":    true,
 	"restart":           true,
@@ -58,13 +60,15 @@ func containsShellMetachars(s string) bool {
 }
 
 // allowedKeys maps each job type to the payload keys it may carry.
-// config_apply is validated for shape, but its execution is not
-// implemented (see Execute): it is reported "failed", never faked.
+// config_apply settings are further validated against the allowlist
+// in validateTypedFields (keys + value types/ranges).
 var allowedKeys = map[string]map[string]bool{
 	"patch_scan":        {},
 	"inventory_refresh": {},
-	"config_apply":      {"settings": true},
+	"config_apply":      {"settings": true, "policy_id": true},
 	"patch_deploy":      {"patch_id": true, "package": true, "package_name": true, "kb_id": true, "title": true},
+	"app_deploy":        {"package": true, "package_name": true, "app_package_id": true, "title": true},
+	"diagnostics":       {},
 	"vuln_scan":         {"verify_finding_id": true},
 	"misconfig_scan":    {"verify_finding_id": true},
 	"restart":           {"delay_seconds": true},
@@ -217,6 +221,35 @@ func validateTypedFields(jobType string, payload map[string]json.RawMessage) err
 			if err := json.Unmarshal(raw, &m); err != nil {
 				return fmt.Errorf("settings must be a JSON object")
 			}
+			if len(m) == 0 {
+				return fmt.Errorf("settings must not be empty")
+			}
+			if err := validateConfigSettings(m); err != nil {
+				return err
+			}
+		} else {
+			return fmt.Errorf("config_apply requires settings")
+		}
+		if id, ok := getString("policy_id"); ok {
+			if !uuidRe.MatchString(id) {
+				return fmt.Errorf("policy_id %q is not a UUID", id)
+			}
+		}
+	case "app_deploy":
+		pkg, _ := getString("package")
+		if alt, ok := getString("package_name"); ok && pkg == "" {
+			pkg = alt
+		}
+		if pkg == "" {
+			return fmt.Errorf("app_deploy requires a package name")
+		}
+		if !validPackageName(pkg) {
+			return fmt.Errorf("package %q is not a valid package name", pkg)
+		}
+		if id, ok := getString("app_package_id"); ok {
+			if !uuidRe.MatchString(id) {
+				return fmt.Errorf("app_package_id %q is not a UUID", id)
+			}
 		}
 	}
 	return nil
@@ -275,6 +308,9 @@ type Executor struct {
 	// SubmitInventory sends a snapshot to the server (nil = skip send,
 	// still report the job as succeeded when collection worked).
 	SubmitInventory func(inv *collect.Inventory) error
+	// ConfigApplier applies config_apply settings (nil = default
+	// applier using the real OS locations).
+	ConfigApplier *ConfigApplier
 }
 
 // Result is the outcome of executing one job.
@@ -313,6 +349,25 @@ func (e *Executor) Execute(ctx context.Context, job *client.Job) Result {
 			if out != nil {
 				return Result{Status: "failed", Output: out, Error: err.Error()}
 			}
+			return Result{Status: "failed", Error: err.Error()}
+		}
+		return Result{Status: "succeeded", Output: out}
+	case "app_deploy":
+		out, err := DeployApp(ctx, payload)
+		if err != nil {
+			if out != nil {
+				return Result{Status: "failed", Output: out, Error: err.Error()}
+			}
+			return Result{Status: "failed", Error: err.Error()}
+		}
+		return Result{Status: "succeeded", Output: out}
+	case "diagnostics":
+		collectFn := e.CollectInventory
+		if collectFn == nil {
+			collectFn = collect.Collect
+		}
+		out, err := CollectDiagnostics(ctx, collectFn)
+		if err != nil {
 			return Result{Status: "failed", Error: err.Error()}
 		}
 		return Result{Status: "succeeded", Output: out}
@@ -365,10 +420,25 @@ func (e *Executor) Execute(ctx context.Context, job *client.Job) Result {
 			"detail": fmt.Sprintf("%s queued", job.Type),
 		}}
 	case "config_apply":
-		// Accepted and shape-validated, but not implemented: report a
-		// clear failure rather than pretending configuration was
-		// applied. The server has no result handler for this type yet.
-		return Result{Status: "failed", Error: "config_apply not yet implemented in agent"}
+		applier := e.ConfigApplier
+		if applier == nil {
+			applier = DefaultConfigApplier()
+		}
+		settings, ok := payload["settings"].(map[string]interface{})
+		if !ok {
+			return Result{Status: "failed", Error: "config_apply requires a settings object"}
+		}
+		out, err := applier.Apply(ctx, settings)
+		if err != nil {
+			// The per-setting results are the honest record: the job
+			// is "failed" when any setting failed, with the output
+			// attached so the server can record what was verified.
+			if out != nil {
+				return Result{Status: "failed", Output: out, Error: err.Error()}
+			}
+			return Result{Status: "failed", Error: err.Error()}
+		}
+		return Result{Status: "succeeded", Output: out}
 	default:
 		return Result{Status: "rejected", Error: fmt.Sprintf("job type %q is not allowlisted", job.Type)}
 	}

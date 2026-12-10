@@ -5,8 +5,10 @@
 // id, severity, evidence, and remediation. It changes nothing on the
 // host: every check reads files, runs read-only commands, or inspects
 // listening sockets. Enforcement ("Deploy Secure Configuration") is a
-// server-side concept; the agent's config_apply job remains a stub
-// (see jobs.go) and must never be presented as enforcement.
+// server-side concept that issues a config_apply job; the agent
+// applies the allowlisted settings in that job and verifies each one
+// (see configapply.go), and only a verification scan can mark the
+// finding verified.
 //
 // Linux checks run on Linux (see misconfig_linux.go); Windows checks
 // run on Windows (see misconfig_windows.go). Each check's parsing is
