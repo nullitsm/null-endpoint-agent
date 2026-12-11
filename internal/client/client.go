@@ -11,6 +11,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,22 @@ import (
 // credential is unknown or revoked. Callers must stop retrying and
 // surface "unenrolled" locally.
 var ErrUnauthorized = errors.New("device credential rejected (401): device is unenrolled or revoked")
+
+// ErrTokenExpired is returned when the server answers 401 with detail
+// device_token_expired: the token passed its 90-day lifetime after the
+// enforcement gate. It wraps ErrUnauthorized; callers must stop
+// retrying and surface "credential expired, re-enroll" locally.
+var ErrTokenExpired = fmt.Errorf("device credential expired (401 device_token_expired): re-enroll required: %w", ErrUnauthorized)
+
+// ErrRotationInProgress is returned when a rotation candidate is
+// already pending server-side (409 rotation_in_progress). The current
+// token stays valid; retry after the candidate expires (max 1 hour).
+var ErrRotationInProgress = errors.New("token rotation already in progress (409)")
+
+// ErrRotationTooEarly is returned when the token is younger than the
+// 7-day eligibility floor (409 device_token_rotation_too_early) and no
+// admin force-rotate is in effect.
+var ErrRotationTooEarly = errors.New("token rotation not yet eligible (409)")
 
 // Client is an agent API client bound to one server base URL.
 type Client struct {
@@ -86,6 +103,8 @@ type EnrollResponse struct {
 	DeviceID               string `json:"device_id"`
 	DeviceToken            string `json:"device_token"`
 	EnrolledOrganizationID string `json:"enrolled_organization_id"`
+	TokenExpiresAt         string `json:"token_expires_at,omitempty"`
+	TokenGeneration        int    `json:"token_generation,omitempty"`
 }
 
 // HeartbeatRequest is POST /api/v1/agents/{device_id}/heartbeat (§9.3).
@@ -98,9 +117,44 @@ type HeartbeatRequest struct {
 
 // HeartbeatResponse is the heartbeat reply.
 type HeartbeatResponse struct {
-	Status      string `json:"status"`
-	ServerTime  string `json:"server_time"`
-	PendingJobs int    `json:"pending_jobs"`
+	Status           string `json:"status"`
+	ServerTime       string `json:"server_time"`
+	PendingJobs      int    `json:"pending_jobs"`
+	TokenExpiresAt   string `json:"token_expires_at,omitempty"`
+	TokenGeneration  int    `json:"token_generation,omitempty"`
+	RotationDue      bool   `json:"rotation_due,omitempty"`
+	RotationRequired bool   `json:"rotation_required,omitempty"`
+}
+
+// RotateResponse is POST /api/v1/agents/{device_id}/token/rotate. The
+// candidate device_token is shown once; persist it before confirming.
+type RotateResponse struct {
+	DeviceToken      string `json:"device_token"`
+	TokenExpiresAt   string `json:"token_expires_at"`
+	TokenGeneration  int    `json:"token_generation"`
+	PendingExpiresAt string `json:"pending_expires_at,omitempty"`
+}
+
+// RotateConfirmResponse is POST .../token/rotate/confirm.
+// AlreadyConfirmed is true when the candidate had already been
+// promoted (a lost confirm response); the token is current either way.
+type RotateConfirmResponse struct {
+	Status           string `json:"status"`
+	AlreadyConfirmed bool   `json:"already_confirmed"`
+	TokenGeneration  int    `json:"token_generation"`
+	TokenExpiresAt   string `json:"token_expires_at"`
+}
+
+// NewRotationID returns a random RFC 4122 version 4 UUID for the
+// rotation idempotency key.
+func NewRotationID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate rotation id: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
 // Job is one delivered job (§9.5). Payload is raw JSON; the jobs package
@@ -172,7 +226,18 @@ func (c *Client) do(ctx context.Context, method, path string, deviceID, deviceTo
 		return fmt.Errorf("read response: %w", err)
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
+		if serverDetail(respData) == "device_token_expired" {
+			return ErrTokenExpired
+		}
 		return ErrUnauthorized
+	}
+	if resp.StatusCode == http.StatusConflict {
+		switch serverDetail(respData) {
+		case "rotation_in_progress":
+			return ErrRotationInProgress
+		case "device_token_rotation_too_early":
+			return ErrRotationTooEarly
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("server returned %d for %s %s: %s", resp.StatusCode, method, path, serverDetail(respData))
@@ -216,6 +281,38 @@ func (c *Client) Heartbeat(ctx context.Context, deviceID, deviceToken string, re
 	var out HeartbeatResponse
 	path := fmt.Sprintf("/api/v1/agents/%s/heartbeat", deviceID)
 	if err := c.do(ctx, http.MethodPost, path, deviceID, deviceToken, req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// RotateToken starts a two-phase token rotation (§9.2): the server
+// mints a pending candidate and returns it once. The caller must
+// persist the candidate before calling ConfirmTokenRotation.
+func (c *Client) RotateToken(ctx context.Context, deviceID, deviceToken, rotationID string) (*RotateResponse, error) {
+	var out RotateResponse
+	path := fmt.Sprintf("/api/v1/agents/%s/token/rotate", deviceID)
+	body := map[string]string{"rotation_id": rotationID}
+	if err := c.do(ctx, http.MethodPost, path, deviceID, deviceToken, body, &out); err != nil {
+		return nil, err
+	}
+	if out.DeviceToken == "" {
+		return nil, fmt.Errorf("rotation response missing device_token")
+	}
+	return &out, nil
+}
+
+// ConfirmTokenRotation confirms a rotation, authenticated with the
+// pending candidate token itself. On success the candidate is the
+// current credential and the old token enters its 24-hour grace.
+func (c *Client) ConfirmTokenRotation(ctx context.Context, deviceID, pendingToken, rotationID string) (*RotateConfirmResponse, error) {
+	var out RotateConfirmResponse
+	path := fmt.Sprintf("/api/v1/agents/%s/token/rotate/confirm", deviceID)
+	body := map[string]string{}
+	if rotationID != "" {
+		body["rotation_id"] = rotationID
+	}
+	if err := c.do(ctx, http.MethodPost, path, deviceID, pendingToken, body, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

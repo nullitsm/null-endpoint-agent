@@ -24,9 +24,26 @@ type Config struct {
 	OrganizationID string `json:"organization_id,omitempty"`
 }
 
-// Credentials holds the device token returned once at enrollment.
+// CredentialsVersion is the current credentials.json format version.
+// Version 1 (no field) held only device_token. Version 2 adds the
+// token expiry/generation and the pending rotation candidate, so a
+// crash between persisting a candidate and confirming it recovers on
+// the next start instead of bricking the device.
+const CredentialsVersion = 2
+
+// Credentials holds the device token returned once at enrollment, plus
+// rotation state. PendingToken is a rotation candidate that has been
+// persisted but not yet confirmed with the server; DeviceToken stays
+// the confirmed credential until confirmation succeeds.
 type Credentials struct {
-	DeviceToken string `json:"device_token"`
+	CredentialsVersion     int    `json:"credentials_version,omitempty"`
+	DeviceToken            string `json:"device_token"`
+	TokenExpiresAt         string `json:"token_expires_at,omitempty"`
+	TokenGeneration        int    `json:"token_generation,omitempty"`
+	PendingToken           string `json:"pending_token,omitempty"`
+	PendingRotationID      string `json:"pending_rotation_id,omitempty"`
+	PendingTokenExpiresAt  string `json:"pending_token_expires_at,omitempty"`
+	PendingTokenGeneration int    `json:"pending_token_generation,omitempty"`
 }
 
 // DefaultDir returns the default configuration directory:
@@ -76,6 +93,9 @@ func LoadCredentials(dir string) (*Credentials, error) {
 	if creds.DeviceToken == "" {
 		return nil, fmt.Errorf("credentials file has no device_token; enroll first")
 	}
+	if creds.CredentialsVersion > CredentialsVersion {
+		return nil, fmt.Errorf("credentials file version %d is newer than this agent supports (%d); upgrade the agent", creds.CredentialsVersion, CredentialsVersion)
+	}
 	return &creds, nil
 }
 
@@ -92,6 +112,9 @@ func Save(dir string, cfg *Config, creds *Credentials) error {
 	}
 	if err := writePrivate(configPath(dir), cfgData); err != nil {
 		return fmt.Errorf("write config: %w", err)
+	}
+	if creds.CredentialsVersion == 0 {
+		creds.CredentialsVersion = CredentialsVersion
 	}
 	credData, err := json.MarshalIndent(creds, "", "  ")
 	if err != nil {
@@ -115,23 +138,65 @@ func SaveConfig(dir string, cfg *Config) error {
 	return writePrivate(configPath(dir), data)
 }
 
-// writePrivate writes data to path with 0600 permissions, creating the
-// file with those permissions from the start (no 0644 window).
-func writePrivate(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+// SaveCredentials writes only credentials.json (0600, atomic). It is
+// the rotation path: persist a pending candidate before confirming,
+// then persist the promoted credential after confirmation.
+func SaveCredentials(dir string, creds *Credentials) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	if creds.CredentialsVersion == 0 {
+		creds.CredentialsVersion = CredentialsVersion
+	}
+	data, err := json.MarshalIndent(creds, "", "  ")
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
+	if err := writePrivate(credsPath(dir), data); err != nil {
+		return fmt.Errorf("write credentials: %w", err)
+	}
+	return nil
+}
+
+// writePrivate writes data to path with 0600 permissions atomically:
+// a temp file in the same directory, fsync, rename over the target,
+// then fsync the directory. A crash mid-write can never leave a torn
+// credentials file: readers see the old file or the new one, whole.
+func writePrivate(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	// Belt and braces: enforce 0600 even if the file pre-existed with
-	// looser permissions.
-	return os.Chmod(path, 0o600)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	// Belt and braces: enforce 0600 on the renamed file.
+	if err := os.Chmod(path, 0o600); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // Enrolled reports whether both config and credentials exist on disk.
