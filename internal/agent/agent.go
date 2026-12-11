@@ -6,6 +6,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +25,12 @@ import (
 // ErrUnenrolled is returned when the server answers 401: the device
 // credential was revoked. The agent stops retrying.
 var ErrUnenrolled = errors.New("unenrolled: device credential was rejected by the server (401)")
+
+// ErrCredentialExpired is returned when the server answers 401
+// device_token_expired: the token passed its lifetime after the
+// enforcement gate. The agent stops retrying; re-enrollment is the
+// only recovery.
+var ErrCredentialExpired = errors.New("credential expired: device token passed its lifetime; re-enroll with a fresh enrollment token")
 
 // ErrUpdated is returned after a verified update was installed: the
 // process should exit so the new binary starts.
@@ -106,11 +114,19 @@ func (r *Runner) cycle(ctx context.Context, first bool) error {
 	if r.logf == nil {
 		r.logf = log.Printf
 	}
+	// Crash recovery first: a persisted-but-unconfirmed rotation
+	// candidate is confirmed before anything else, so the promoted
+	// token (or the still-valid old one) is what heartbeats use.
+	r.confirmPendingIfAny(ctx)
 	hb, err := r.heartbeat(ctx)
 	if err != nil {
 		return err
 	}
 	r.logf("heartbeat ok (pending_jobs=%d)", hb.PendingJobs)
+	r.syncTokenMeta(hb)
+	if hb.RotationDue {
+		r.maybeRotate(ctx, hb)
+	}
 	if first || time.Since(r.lastInv) >= r.InventoryEvery {
 		if err := r.submitInventory(ctx); err != nil {
 			return err
@@ -122,8 +138,8 @@ func (r *Runner) cycle(ctx context.Context, first bool) error {
 	for i := 0; i < 10; i++ {
 		job, err := r.Client.NextJob(ctx, r.cfg.DeviceID, r.creds.DeviceToken)
 		if err != nil {
-			if errors.Is(err, client.ErrUnauthorized) {
-				return ErrUnenrolled
+			if authErr := mapAuthErr(err); authErr != nil {
+				return authErr
 			}
 			return fmt.Errorf("poll jobs: %w", err)
 		}
@@ -143,6 +159,18 @@ func (r *Runner) cycle(ctx context.Context, first bool) error {
 	return nil
 }
 
+// mapAuthErr converts a client auth failure to the runner error that
+// stops the loop, or nil when err is not an auth failure.
+func mapAuthErr(err error) error {
+	if errors.Is(err, client.ErrTokenExpired) {
+		return ErrCredentialExpired
+	}
+	if errors.Is(err, client.ErrUnauthorized) {
+		return ErrUnenrolled
+	}
+	return nil
+}
+
 func (r *Runner) heartbeat(ctx context.Context) (*client.HeartbeatResponse, error) {
 	req := client.HeartbeatRequest{
 		Status:       "online",
@@ -152,12 +180,150 @@ func (r *Runner) heartbeat(ctx context.Context) (*client.HeartbeatResponse, erro
 	}
 	hb, err := r.Client.Heartbeat(ctx, r.cfg.DeviceID, r.creds.DeviceToken, req)
 	if err != nil {
-		if errors.Is(err, client.ErrUnauthorized) {
-			return nil, ErrUnenrolled
+		if authErr := mapAuthErr(err); authErr != nil {
+			return nil, authErr
 		}
 		return nil, fmt.Errorf("heartbeat: %w", err)
 	}
 	return hb, nil
+}
+
+// syncTokenMeta records the server-reported token generation/expiry
+// locally (backfilled rows, force-rotate shortening) when no rotation
+// candidate is in flight.
+func (r *Runner) syncTokenMeta(hb *client.HeartbeatResponse) {
+	if r.creds.PendingToken != "" {
+		return
+	}
+	changed := false
+	if hb.TokenGeneration != 0 && hb.TokenGeneration != r.creds.TokenGeneration {
+		if r.creds.TokenGeneration != 0 && hb.TokenGeneration > r.creds.TokenGeneration {
+			// The server generation advanced without us: a rotation
+			// was confirmed elsewhere, or our confirm landed but the
+			// local promotion was lost. The token we hold is now
+			// previous-generation (24h grace); surface it loudly.
+			r.logf("warning: server token generation %d is ahead of local %d; this credential may stop working after its grace window", hb.TokenGeneration, r.creds.TokenGeneration)
+		}
+		r.creds.TokenGeneration = hb.TokenGeneration
+		changed = true
+	}
+	if hb.TokenExpiresAt != "" && hb.TokenExpiresAt != r.creds.TokenExpiresAt {
+		r.creds.TokenExpiresAt = hb.TokenExpiresAt
+		changed = true
+	}
+	if changed {
+		if err := config.SaveCredentials(r.ConfigDir, r.creds); err != nil {
+			r.logf("warning: could not persist token metadata: %v", err)
+		}
+	}
+}
+
+// rotationJitter is a deterministic per-device offset in [0, 24h) so a
+// fleet that enrolled together does not rotate in the same minute.
+// The due time is expiry minus the 30-day rotation lead.
+func (r *Runner) rotationJitter() time.Duration {
+	sum := sha256.Sum256([]byte(r.cfg.DeviceID + "/" + fmt.Sprint(r.creds.TokenGeneration)))
+	return time.Duration(binary.BigEndian.Uint32(sum[:4])%86400) * time.Second
+}
+
+// maybeRotate runs one two-phase rotation when the heartbeat says the
+// token is due. Failures are logged and retried on a later heartbeat:
+// the current token stays valid until a candidate confirms, so a
+// failed rotation must never stop the agent. Force-rotate and
+// near-expiry tokens skip the jitter.
+func (r *Runner) maybeRotate(ctx context.Context, hb *client.HeartbeatResponse) {
+	if r.creds.PendingToken != "" {
+		return // confirmPendingIfAny owns the in-flight candidate
+	}
+	serverNow, err := time.Parse(time.RFC3339, hb.ServerTime)
+	if err != nil {
+		serverNow = time.Now().UTC()
+	}
+	if !hb.RotationRequired && hb.TokenExpiresAt != "" {
+		if expires, err := time.Parse(time.RFC3339, hb.TokenExpiresAt); err == nil {
+			dueAt := expires.Add(-30 * 24 * time.Hour)
+			if serverNow.Before(dueAt.Add(r.rotationJitter())) && expires.Sub(serverNow) > 7*24*time.Hour {
+				return // jitter window has not opened yet
+			}
+		}
+	}
+	rotationID, err := client.NewRotationID()
+	if err != nil {
+		r.logf("token rotation skipped: %v", err)
+		return
+	}
+	candidate, err := r.Client.RotateToken(ctx, r.cfg.DeviceID, r.creds.DeviceToken, rotationID)
+	if err != nil {
+		if errors.Is(err, client.ErrRotationInProgress) {
+			r.logf("token rotation already in progress server-side; will retry after the candidate expires")
+			return
+		}
+		if errors.Is(err, client.ErrRotationTooEarly) {
+			r.logf("token rotation not yet eligible; will retry when due")
+			return
+		}
+		r.logf("token rotation start failed (continuing on current token): %v", err)
+		return
+	}
+	// Persist the candidate BEFORE confirming: a crash here recovers
+	// by confirming on the next start.
+	r.creds.PendingToken = candidate.DeviceToken
+	r.creds.PendingRotationID = rotationID
+	r.creds.PendingTokenExpiresAt = candidate.TokenExpiresAt
+	r.creds.PendingTokenGeneration = candidate.TokenGeneration
+	if err := config.SaveCredentials(r.ConfigDir, r.creds); err != nil {
+		r.logf("token rotation aborted: could not persist candidate credential: %v", err)
+		r.creds.PendingToken = ""
+		r.creds.PendingRotationID = ""
+		r.creds.PendingTokenExpiresAt = ""
+		r.creds.PendingTokenGeneration = 0
+		return
+	}
+	r.confirmPendingIfAny(ctx)
+}
+
+// confirmPendingIfAny confirms a persisted rotation candidate. On
+// success the candidate becomes the stored credential. A 401 means
+// the candidate expired unconfirmed: discard it and keep the old
+// token. Any other failure keeps the candidate for the next cycle
+// (the old token is still valid, or in its grace window if the
+// server already promoted and the response was lost).
+func (r *Runner) confirmPendingIfAny(ctx context.Context) {
+	if r.creds.PendingToken == "" {
+		return
+	}
+	resp, err := r.Client.ConfirmTokenRotation(ctx, r.cfg.DeviceID, r.creds.PendingToken, r.creds.PendingRotationID)
+	if err != nil {
+		if errors.Is(err, client.ErrUnauthorized) {
+			r.logf("pending token rotation candidate was rejected (expired); discarding it and continuing on the current token")
+			r.creds.PendingToken = ""
+			r.creds.PendingRotationID = ""
+			r.creds.PendingTokenExpiresAt = ""
+			r.creds.PendingTokenGeneration = 0
+			if saveErr := config.SaveCredentials(r.ConfigDir, r.creds); saveErr != nil {
+				r.logf("warning: could not persist discarded candidate: %v", saveErr)
+			}
+			return
+		}
+		r.logf("token rotation confirm failed (will retry next cycle): %v", err)
+		return
+	}
+	r.creds.DeviceToken = r.creds.PendingToken
+	r.creds.TokenGeneration = resp.TokenGeneration
+	r.creds.TokenExpiresAt = resp.TokenExpiresAt
+	r.creds.PendingToken = ""
+	r.creds.PendingRotationID = ""
+	r.creds.PendingTokenExpiresAt = ""
+	r.creds.PendingTokenGeneration = 0
+	if err := config.SaveCredentials(r.ConfigDir, r.creds); err != nil {
+		// The server has promoted the candidate; the in-memory
+		// credential is correct for this process, and the on-disk
+		// pending candidate will re-confirm (idempotently) on the
+		// next start.
+		r.logf("warning: rotation confirmed but persisting the new credential failed: %v", err)
+		return
+	}
+	r.logf("device token rotated to generation %d (expires %s)", resp.TokenGeneration, resp.TokenExpiresAt)
 }
 
 func (r *Runner) submitInventory(ctx context.Context) error {
@@ -170,8 +336,8 @@ func (r *Runner) submitInventory(ctx context.Context) error {
 		return err
 	}
 	if err := r.Client.SubmitInventory(ctx, r.cfg.DeviceID, r.creds.DeviceToken, m); err != nil {
-		if errors.Is(err, client.ErrUnauthorized) {
-			return ErrUnenrolled
+		if authErr := mapAuthErr(err); authErr != nil {
+			return authErr
 		}
 		return fmt.Errorf("submit inventory: %w", err)
 	}
@@ -209,8 +375,8 @@ func (r *Runner) executeJob(ctx context.Context, job *client.Job) error {
 		FinishedAt: finished.Format(time.RFC3339),
 	}
 	if err := r.Client.SubmitJobResult(ctx, r.cfg.DeviceID, r.creds.DeviceToken, job.JobID, result); err != nil {
-		if errors.Is(err, client.ErrUnauthorized) {
-			return ErrUnenrolled
+		if authErr := mapAuthErr(err); authErr != nil {
+			return authErr
 		}
 		return fmt.Errorf("submit job result for %s: %w", job.JobID, err)
 	}
@@ -221,8 +387,8 @@ func (r *Runner) checkUpdate(ctx context.Context) error {
 	_, osName, _, _, _ := collect.DeviceIdentity()
 	chk, err := r.Client.CheckUpdate(ctx, r.cfg.DeviceID, r.creds.DeviceToken, config.Version, osName, arch())
 	if err != nil {
-		if errors.Is(err, client.ErrUnauthorized) {
-			return ErrUnenrolled
+		if authErr := mapAuthErr(err); authErr != nil {
+			return authErr
 		}
 		// An update check is advisory: log and continue.
 		r.logf("update check failed (continuing): %v", err)

@@ -16,7 +16,8 @@ scan result is a valid honest result. NULL branding only, never NEXUS.
 |---|---|
 | Enroll | `POST /api/v1/agents/enroll` with a one-time token; stores the returned `device_token` in `credentials.json` (0600), never in logs or config |
 | Auth | Every agent call sends `X-Device-Id` + `X-Device-Token`. No user Bearer token. A 401 means revoked: the agent stops and prints `unenrolled` (exit code 3) |
-| Heartbeat | `POST .../heartbeat` at start and every 30 minutes; response `pending_jobs` drives job polling |
+| Heartbeat | `POST .../heartbeat` at start and every 30 minutes; response `pending_jobs` drives job polling, `rotation_due` drives token rotation |
+| Token rotation | Device tokens live 90 days; rotation is due at 60 days. Two-phase: `POST .../token/rotate` mints a candidate, the agent persists it in `credentials.json` (v2, atomic write) before `POST .../token/rotate/confirm` promotes it; a crash between persist and confirm recovers on the next start, and a rejected/expired candidate is discarded with the old token kept. A 401 `device_token_expired` stops the agent with a re-enroll message (exit code 3) |
 | Inventory | `POST .../inventory` on enrollment, on start, and at most hourly. Exactly the six sections the backend accepts (`collected_at`, `os`, `hardware`, `network`, `software`, `services`); anything else is rejected server-side |
 | Jobs | `GET .../jobs/next` after each heartbeat; results via `POST .../jobs/{job_id}/result` with `succeeded` / `failed` / `rejected` |
 | Updates | `GET /api/v1/agents/updates/check`; a download is SHA-256 verified (and signature-verified when a signature is present) before anything is installed. Nothing is installed unless offered through this endpoint. The backend currently always reports no update (no artifact storage) |
@@ -134,7 +135,7 @@ on macOS, `%APPDATA%\null-agent\` on Windows), or
 `$NULL_AGENT_CONFIG_DIR` / `--config-dir`:
 
 - `config.json`: server URL, device id, organization id (0600, no secrets)
-- `credentials.json`: device token only (0600)
+- `credentials.json`: device token plus rotation state (credentials_version 2: expiry, generation, pending candidate), 0600, written atomically (temp file, fsync, rename)
 - `update_pubkey.b64` (optional): base64 Ed25519 public key used to
   verify signed updates. If an update carries a signature and no key is
   configured, the update is refused.

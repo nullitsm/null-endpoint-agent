@@ -121,7 +121,13 @@ func cmdEnroll(args []string) int {
 		OrganizationID: resp.EnrolledOrganizationID,
 	}
 	// The device token is stored, never printed.
-	if err := config.Save(*configDir, cfg, &config.Credentials{DeviceToken: resp.DeviceToken}); err != nil {
+	creds := &config.Credentials{
+		CredentialsVersion: config.CredentialsVersion,
+		DeviceToken:        resp.DeviceToken,
+		TokenExpiresAt:     resp.TokenExpiresAt,
+		TokenGeneration:    resp.TokenGeneration,
+	}
+	if err := config.Save(*configDir, cfg, creds); err != nil {
 		fmt.Fprintf(os.Stderr, "enroll: failed to store credentials: %v\n", err)
 		return 1
 	}
@@ -184,6 +190,10 @@ func cmdRun(args []string) int {
 	}
 	if runErr == nil {
 		return 0
+	}
+	if errors.Is(runErr, agent.ErrCredentialExpired) {
+		fmt.Fprintln(os.Stderr, "credential expired: this device's token passed its lifetime. Re-enroll with a fresh enrollment token.")
+		return 3
 	}
 	if errors.Is(runErr, agent.ErrUnenrolled) {
 		fmt.Fprintln(os.Stderr, "unenrolled: this device's credential was rejected by the server. Re-enroll with a fresh enrollment token.")
