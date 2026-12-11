@@ -24,13 +24,14 @@ import (
 	"github.com/nullitsm/null-endpoint-agent/internal/client"
 	"github.com/nullitsm/null-endpoint-agent/internal/collect"
 	"github.com/nullitsm/null-endpoint-agent/internal/config"
+	"github.com/nullitsm/null-endpoint-agent/internal/update"
 )
 
 const usage = `null-agent: NULL ITSM endpoint agent (version %s)
 
 Usage:
   null-agent enroll --server <url> --token <enrollment-token>
-  null-agent run [--server <url>] [--once] [--allow-power-actions] [--allow-self-update]
+  null-agent run [--server <url>] [--once] [--allow-power-actions] [--allow-self-update] [--allow-dev-update-key]
   null-agent version
 
 Global flags:
@@ -153,6 +154,7 @@ func cmdRun(args []string) int {
 	once := fs.Bool("once", false, "run a single heartbeat/inventory/job cycle, then exit")
 	allowPower := fs.Bool("allow-power-actions", false, "allow restart/shutdown jobs (off by default)")
 	allowSelfUpdate := fs.Bool("allow-self-update", false, "install verified updates offered by the server")
+	allowDevUpdateKey := fs.Bool("allow-dev-update-key", false, "DEV ONLY: trust update_pubkey.b64 as the update key (loopback servers only)")
 	configDir := fs.String("config-dir", config.DefaultDir(), "config/credential directory")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -172,6 +174,15 @@ func cmdRun(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "run: %v\n", err)
 		return 1
+	}
+	runner.AllowDevUpdateKey = *allowDevUpdateKey
+	// Self-check an update-pending marker from a previous self-update.
+	// A mismatch logs restore instructions; there is no automatic
+	// rollback (no supervisor), restoring .prev is an operator action.
+	if exe, err := os.Executable(); err == nil {
+		if line, _ := update.CheckPendingMarker(exe, config.Version); line != "" {
+			log.Print(line)
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

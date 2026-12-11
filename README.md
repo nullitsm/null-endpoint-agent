@@ -19,7 +19,7 @@ scan result is a valid honest result. NULL branding only, never NEXUS.
 | Heartbeat | `POST .../heartbeat` at start and every 30 minutes; response `pending_jobs` drives job polling |
 | Inventory | `POST .../inventory` on enrollment, on start, and at most hourly. Exactly the six sections the backend accepts (`collected_at`, `os`, `hardware`, `network`, `software`, `services`); anything else is rejected server-side |
 | Jobs | `GET .../jobs/next` after each heartbeat; results via `POST .../jobs/{job_id}/result` with `succeeded` / `failed` / `rejected` |
-| Updates | `GET /api/v1/agents/updates/check`; a download is SHA-256 verified (and signature-verified when a signature is present) before anything is installed. Nothing is installed unless offered through this endpoint. The backend currently always reports no update (no artifact storage) |
+| Updates | `GET /api/v1/agents/updates/check`; manifest-signed offers only (see Signed updates below). Nothing is installed unless offered through this endpoint and verified against a key embedded in the binary |
 
 ## Job allowlist (hard rule)
 
@@ -135,9 +135,12 @@ on macOS, `%APPDATA%\null-agent\` on Windows), or
 
 - `config.json`: server URL, device id, organization id (0600, no secrets)
 - `credentials.json`: device token only (0600)
-- `update_pubkey.b64` (optional): base64 Ed25519 public key used to
-  verify signed updates. If an update carries a signature and no key is
-  configured, the update is refused.
+- `update_pubkey.b64` (dev only): base64 Ed25519 public key honored
+  ONLY with `--allow-dev-update-key` against a loopback server. It is
+  not a trust root in production; release keys are embedded in the
+  binary.
+- `update_state.json`: last accepted release version/released_at
+  (anti-rollback record)
 
 Local development against a backend on this machine uses plain HTTP
 only for loopback hosts (`http://127.0.0.1:8001`); plain HTTP to any
@@ -153,8 +156,8 @@ other host is refused.
   build-tagged)
 - `internal/jobs/`: job allowlist validation, patch scan/deploy,
   vuln scan, power actions
-- `internal/update/`: SHA-256 + Ed25519 signature verification,
-  verified install
+- `internal/update/`: signed-manifest verification (embedded keyring),
+  streaming exact-size/SHA-256 staging, .prev + marker install
 - `internal/agent/`: run loop (heartbeat / inventory / jobs / updates)
 
 ## Status / not yet done
@@ -174,4 +177,26 @@ other host is refused.
 - No installer / service unit yet (systemd, launchd, Windows Service):
   the agent runs in the foreground today.
 - Update install replaces the running binary and exits; a supervisor
-  (systemd/launchd) is needed to restart it.
+  (systemd/launchd) is needed to restart it. There is no automatic
+  rollback: the previous binary is kept as `null-agent.prev` with an
+  update-pending marker, and restoring it is an operator action.
+
+## Signed updates
+
+Self-update is opt-in (`--allow-self-update`) and fails closed. The
+server offers a signed manifest (`null-agent-release-v1`, binding
+version/os/arch/sha256/size_bytes/released_at/expires_at/signing_kid);
+the agent verifies it against a release public key EMBEDDED in the
+binary before downloading, refuses unsigned/unknown-kid/placeholder/
+platform-mismatched/downgrade/expired offers, streams the download
+checking exact size and SHA-256 against the manifest, then installs
+keeping `null-agent.prev` plus an update-pending marker that is
+self-checked on next start.
+
+The embedded keyring currently contains a clearly marked
+PLACEHOLDER/TEST key only, so no real update installs until the
+operator release public key is embedded in a new build (the private
+key stays operator-held, never on the API host; the API verifies with
+public keys only). Register releases with the API repo's
+`scripts/register_agent_release.py` using GOOS/GOARCH names
+(`linux`/`darwin`/`windows`, `amd64`/`arm64`).

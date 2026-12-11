@@ -1,0 +1,9 @@
+{
+  "comment": "TEST VECTOR ONLY. The seed below is derived from a public test string and must never sign a real release. Same file in the agent repo (internal/update/testdata).",
+  "kid": "2945168abb983979",
+  "public_key_b64": "go/qKY9hUGi28Y01rOU1wPMaLxWbYGR7Sh3BwIh09Rc=",
+  "test_seed_b64": "I7kMTO+IZaO6zLVI6UBNujzBhFWJ0TD5tAMT9hXVm9M=",
+  "artifact": "null-agent test artifact bytes v0.3.0",
+  "manifest_json": "{\"arch\":\"amd64\",\"expires_at\":\"2027-03-11T00:00:00Z\",\"os\":\"linux\",\"released_at\":\"2026-12-11T00:00:00Z\",\"sha256\":\"3228cb484645082ce95de9ac4fb57b86f8b7bf2d09727a453488d41586482240\",\"signing_kid\":\"2945168abb983979\",\"size_bytes\":37,\"v\":1,\"version\":\"0.3.0\"}",
+  "signature_b64": "rJEXoFqIwhu+wrBlllujxpGHbUnp0jozFgBEt1FOIpYyOTe35xIsjfY6X2INdWk/MtMiz7pg6OPkMvMEEROiBA=="
+}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/nullitsm/null-endpoint-agent/internal/client"
@@ -30,13 +31,16 @@ var ErrUpdated = errors.New("agent updated: restart to run the new version")
 
 // Runner holds the agent's runtime state.
 type Runner struct {
-	Client           *client.Client
-	ConfigDir        string
-	AllowPower       bool
-	AllowSelfUpdate  bool
-	HeartbeatEvery   time.Duration // default 30m
-	InventoryEvery   time.Duration // default 1h
-	UpdateCheckEvery time.Duration // default 24h
+	Client          *client.Client
+	ConfigDir       string
+	AllowPower      bool
+	AllowSelfUpdate bool
+	// AllowDevUpdateKey honors update_pubkey.b64 as a dev trust root,
+	// only against a loopback server. Never set in production.
+	AllowDevUpdateKey bool
+	HeartbeatEvery    time.Duration // default 30m
+	InventoryEvery    time.Duration // default 1h
+	UpdateCheckEvery  time.Duration // default 24h
 
 	cfg     *config.Config
 	creds   *config.Credentials
@@ -217,6 +221,32 @@ func (r *Runner) executeJob(ctx context.Context, job *client.Job) error {
 	return nil
 }
 
+// updateKeyring resolves the trust root for one update check: the
+// embedded keyring, or the dev key file when the loopback dev hatch
+// is explicitly enabled. The dev hatch is refused against any
+// non-loopback server, so a config-dir write cannot become a trust
+// root in production.
+func (r *Runner) updateKeyring() (update.Keyring, bool, error) {
+	if !r.AllowDevUpdateKey {
+		return update.EmbeddedKeyring, false, nil
+	}
+	if !r.Client.IsLoopback() {
+		return nil, false, fmt.Errorf(
+			"--allow-dev-update-key is honored only against a loopback server; refusing dev update key for %s",
+			r.Client.BaseURL(),
+		)
+	}
+	pubKey, err := update.LoadPublicKey(r.ConfigDir)
+	if err != nil {
+		return nil, false, err
+	}
+	if pubKey == "" {
+		return nil, false, fmt.Errorf("--allow-dev-update-key set but no update_pubkey.b64 in config dir")
+	}
+	keyring, err := update.DevKeyring(pubKey)
+	return keyring, true, err
+}
+
 func (r *Runner) checkUpdate(ctx context.Context) error {
 	_, osName, _, _, _ := collect.DeviceIdentity()
 	chk, err := r.Client.CheckUpdate(ctx, r.cfg.DeviceID, r.creds.DeviceToken, config.Version, osName, arch())
@@ -233,39 +263,83 @@ func (r *Runner) checkUpdate(ctx context.Context) error {
 	}
 	r.logf("update %s offered", chk.Version)
 	if chk.DownloadURL == "" {
-		// The backend offers no artifact storage yet (§9.6): an
-		// update with no download URL is not installable, and the
-		// agent must not claim otherwise.
 		r.logf("update %s has no download URL; not installing", chk.Version)
 		return nil
 	}
-	data, err := r.Client.DownloadAuthenticated(ctx, r.cfg.DeviceID, r.creds.DeviceToken, chk.DownloadURL)
+	keyring, allowPlaceholder, err := r.updateKeyring()
 	if err != nil {
-		r.logf("update download failed: %v", err)
-		return nil
-	}
-	pubKey, err := update.LoadPublicKey(r.ConfigDir)
-	if err != nil {
-		r.logf("update key load failed: %v", err)
-		return nil
-	}
-	if err := update.VerifyOffered(data, chk.SHA256, chk.Signature, pubKey); err != nil {
 		r.logf("update verification FAILED for %s: %v (not installing)", chk.Version, err)
 		return nil
 	}
-	r.logf("update %s downloaded and verified (SHA-256 ok)", chk.Version)
+	// Judge expiry against server time when offered, not local clock.
+	now := time.Now().UTC()
+	if chk.ServerTime != "" {
+		if parsed, perr := time.Parse(time.RFC3339, chk.ServerTime); perr == nil {
+			now = parsed
+		}
+	}
+	state := update.LoadState(r.ConfigDir)
+	var lastReleased time.Time
+	if state.LastReleasedAt != "" {
+		lastReleased, _ = time.Parse(time.RFC3339, state.LastReleasedAt)
+	}
+	opts := update.VerifyOptions{
+		CurrentVersion:   config.Version,
+		OS:               osName,
+		Arch:             arch(),
+		Now:              now,
+		LastReleasedAt:   lastReleased,
+		AllowPlaceholder: allowPlaceholder,
+	}
+	offer := update.Offer{
+		Version:      chk.Version,
+		SHA256:       chk.SHA256,
+		Signature:    chk.Signature,
+		SignatureAlg: chk.SignatureAlg,
+		SigningKID:   chk.SigningKID,
+		ManifestJSON: chk.ManifestJSON,
+		SizeBytes:    chk.SizeBytes,
+	}
+	// Fail closed BEFORE downloading: unsigned, unknown kid,
+	// placeholder key, platform mismatch, downgrade, and expired
+	// offers never reach the download.
+	manifest, err := update.VerifyManifestOffer(offer, keyring, opts)
+	if err != nil {
+		r.logf("update verification FAILED for %s: %v (not installing)", chk.Version, err)
+		return nil
+	}
 	if !r.AllowSelfUpdate {
-		r.logf("self-update not enabled; rerun with --allow-self-update to install %s", chk.Version)
+		r.logf("update %s verified (manifest signature ok); self-update not enabled; rerun with --allow-self-update to install", chk.Version)
 		return nil
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("self-update: %w", err)
 	}
-	if err := update.Install(data, exe); err != nil {
+	body, err := r.Client.DownloadAuthenticatedStream(ctx, r.cfg.DeviceID, r.creds.DeviceToken, chk.DownloadURL)
+	if err != nil {
+		r.logf("update download failed: %v", err)
+		return nil
+	}
+	defer body.Close()
+	// Exact size + SHA-256 against the signed manifest, while
+	// streaming, before anything is staged as installable.
+	staged, err := update.StageVerified(body, manifest, filepath.Dir(exe))
+	if err != nil {
+		r.logf("update verification FAILED for %s: %v (not installing)", chk.Version, err)
+		return nil
+	}
+	defer os.Remove(staged)
+	if err := update.InstallStaged(staged, exe, manifest.Version, manifest.ReleasedAt); err != nil {
 		return fmt.Errorf("self-update install: %w", err)
 	}
-	r.logf("updated to %s; restart the agent to run the new version", chk.Version)
+	if err := update.SaveState(r.ConfigDir, update.State{
+		LastVersion:    manifest.Version,
+		LastReleasedAt: manifest.ReleasedAt,
+	}); err != nil {
+		r.logf("update installed but state record failed (anti-rollback record stale): %v", err)
+	}
+	r.logf("updated to %s; previous binary kept at %s; restart the agent to run the new version", chk.Version, update.PrevPath(exe))
 	return ErrUpdated
 }
 

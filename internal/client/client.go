@@ -65,6 +65,13 @@ func isLoopback(host string) bool {
 // BaseURL returns the configured server base URL.
 func (c *Client) BaseURL() string { return c.baseURL }
 
+// IsLoopback reports whether the configured server is a loopback
+// host. Dev escape hatches (dev update key) are honored only then.
+func (c *Client) IsLoopback() bool {
+	u, err := url.Parse(c.baseURL)
+	return err == nil && isLoopback(u.Hostname())
+}
+
 // DeviceInfo describes the local device for enrollment (§9.1).
 type DeviceInfo struct {
 	Hostname  string `json:"hostname"`
@@ -128,13 +135,22 @@ type JobResultRequest struct {
 }
 
 // UpdateCheckResponse is GET /api/v1/agents/updates/check (§9.6).
+// ManifestJSON is the exact canonical manifest string that was
+// signed; the agent verifies the signature over those bytes verbatim.
 type UpdateCheckResponse struct {
 	UpdateAvailable bool   `json:"update_available"`
 	Version         string `json:"version,omitempty"`
 	DownloadURL     string `json:"download_url,omitempty"`
 	SHA256          string `json:"sha256,omitempty"`
 	Signature       string `json:"signature,omitempty"`
+	SignatureAlg    string `json:"signature_alg,omitempty"`
+	SigningKID      string `json:"signing_kid,omitempty"`
+	ManifestJSON    string `json:"manifest_json,omitempty"`
+	SizeBytes       int64  `json:"size_bytes,omitempty"`
+	ReleasedAt      string `json:"released_at,omitempty"`
+	ExpiresAt       string `json:"expires_at,omitempty"`
 	ReleaseNotes    string `json:"release_notes,omitempty"`
+	ServerTime      string `json:"server_time,omitempty"`
 }
 
 // do performs one request. deviceID/deviceToken add the §9.2 auth
@@ -284,7 +300,26 @@ func (c *Client) Download(ctx context.Context, downloadURL string) ([]byte, erro
 // attached (X-Device-Id / X-Device-Token), as the backend download
 // route requires. deviceID/deviceToken must be the enrolled device's
 // own credentials; empty credentials behave exactly like Download.
+// It buffers the body (256 MiB cap); the self-update path uses
+// DownloadAuthenticatedStream so size/hash are checked while
+// streaming against the signed manifest.
 func (c *Client) DownloadAuthenticated(ctx context.Context, deviceID, deviceToken, downloadURL string) ([]byte, error) {
+	body, err := c.DownloadAuthenticatedStream(ctx, deviceID, deviceToken, downloadURL)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, 256<<20))
+	if err != nil {
+		return nil, fmt.Errorf("download update: %w", err)
+	}
+	return data, nil
+}
+
+// DownloadAuthenticatedStream is DownloadAuthenticated returning the
+// response body for streaming verification. The caller must close it.
+// Origin rules are identical: only the configured backend origin.
+func (c *Client) DownloadAuthenticatedStream(ctx context.Context, deviceID, deviceToken, downloadURL string) (io.ReadCloser, error) {
 	u, err := url.Parse(downloadURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid download URL: %w", err)
@@ -313,14 +348,9 @@ func (c *Client) DownloadAuthenticated(ctx context.Context, deviceID, deviceToke
 	if err != nil {
 		return nil, fmt.Errorf("download update: %w", err)
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
 		return nil, fmt.Errorf("download update: server returned %d", resp.StatusCode)
 	}
-	// 256 MiB cap: an agent binary has no business being larger.
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
-	if err != nil {
-		return nil, fmt.Errorf("download update: %w", err)
-	}
-	return data, nil
+	return resp.Body, nil
 }
