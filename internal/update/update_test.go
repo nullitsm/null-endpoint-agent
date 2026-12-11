@@ -48,7 +48,7 @@ func TestVerifySignatureRoundTrip(t *testing.T) {
 	}
 }
 
-func TestVerifyOfferedRefusesSignedUpdateWithoutKey(t *testing.T) {
+func TestVerifyOfferedRefusesUnsignedAndKeyless(t *testing.T) {
 	data := []byte("update bytes")
 	sum := sha256.Sum256(data)
 	good := hex.EncodeToString(sum[:])
@@ -56,10 +56,10 @@ func TestVerifyOfferedRefusesSignedUpdateWithoutKey(t *testing.T) {
 	if err := VerifyOffered(data, good, base64.StdEncoding.EncodeToString([]byte("sig")), ""); err == nil {
 		t.Fatal("signed update with no configured key must be refused")
 	}
-	// Unsigned update with a good SHA-256: allowed (SHA-256 is the
-	// check the server offers today).
-	if err := VerifyOffered(data, good, "", ""); err != nil {
-		t.Fatalf("unsigned update with good SHA-256 must verify: %v", err)
+	// Unsigned update with a good SHA-256: REFUSED. The digest comes
+	// from the same server response, so it proves nothing.
+	if err := VerifyOffered(data, good, "", ""); err == nil {
+		t.Fatal("unsigned update must be refused even with a good SHA-256")
 	}
 }
 
