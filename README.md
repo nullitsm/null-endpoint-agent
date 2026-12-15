@@ -24,7 +24,7 @@ scan result is a valid honest result. NULL branding only, never NEXUS.
 ## Job allowlist (hard rule)
 
 Only these types ever execute: `patch_scan`, `inventory_refresh`,
-`config_apply`, `patch_deploy`, `app_deploy`, `diagnostics`,
+`config_apply`, `patch_deploy`, `app_deploy`, `app_uninstall`, `diagnostics`,
 `vuln_scan`, `misconfig_scan`, `restart`, `shutdown`.
 Any other type, any payload key outside the type's shape, any string
 value containing shell metacharacters (`; & | $ \` ' " < > ( ) { } * ? ~ # !`
@@ -83,6 +83,15 @@ lists, never through a shell.
   only `app_package_id` and no package name is reported `failed` and
   installs nothing. Windows cannot install from this payload (it
   needs the installer file) and reports `failed` with that detail.
+- **app_uninstall**: removes the application package named in the
+  payload via the OS package manager (`apt-get remove`/`dnf remove`
+  on Linux, `brew uninstall` on macOS; remove, not purge, so
+  configuration files stay) and verifies the package is no longer
+  installed afterwards. A package that was not installed is reported
+  `uninstalled` with that stated plainly. Output
+  `{"app_package_id": str, "package": str, "status": "uninstalled" |
+  "failed", "detail"?: str}`. Windows cannot remove from this payload
+  and reports `failed` with that detail.
 - **diagnostics**: gathers the real local facts the agent already
   collects for inventory (OS, hardware, network, software, services)
   and returns them as the job output. It runs no commands beyond what
