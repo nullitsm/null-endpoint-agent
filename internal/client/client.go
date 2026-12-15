@@ -88,12 +88,32 @@ type EnrollResponse struct {
 	EnrolledOrganizationID string `json:"enrolled_organization_id"`
 }
 
+// UtilizationSample is the optional DEX-lite sample on a heartbeat
+// (migration 0060). Percentages are pointers: a metric the agent
+// could not genuinely measure is omitted and named in Unsupported,
+// never sent as zero.
+type UtilizationSample struct {
+	SampledAt         string   `json:"sampled_at"`
+	CPUPercent        *float64 `json:"cpu_percent,omitempty"`
+	MemoryPercent     *float64 `json:"memory_percent,omitempty"`
+	MemoryTotalMB     *uint64  `json:"memory_total_mb,omitempty"`
+	MemoryAvailableMB *uint64  `json:"memory_available_mb,omitempty"`
+	DiskPercent       *float64 `json:"disk_percent,omitempty"`
+	DiskMountPoint    string   `json:"disk_mount_point,omitempty"`
+	DiskTotalMB       *uint64  `json:"disk_total_mb,omitempty"`
+	DiskFreeMB        *uint64  `json:"disk_free_mb,omitempty"`
+	SampleWindowMS    *int     `json:"sample_window_ms,omitempty"`
+	Source            string   `json:"source,omitempty"`
+	Unsupported       []string `json:"unsupported,omitempty"`
+}
+
 // HeartbeatRequest is POST /api/v1/agents/{device_id}/heartbeat (§9.3).
 type HeartbeatRequest struct {
-	Status       string `json:"status"`
-	AgentVersion string `json:"agent_version"`
-	LastSeenAt   string `json:"last_seen_at,omitempty"`
-	IPAddress    string `json:"ip_address,omitempty"`
+	Status       string             `json:"status"`
+	AgentVersion string             `json:"agent_version"`
+	LastSeenAt   string             `json:"last_seen_at,omitempty"`
+	IPAddress    string             `json:"ip_address,omitempty"`
+	Utilization  *UtilizationSample `json:"utilization,omitempty"`
 }
 
 // HeartbeatResponse is the heartbeat reply.
