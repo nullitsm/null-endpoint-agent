@@ -139,7 +139,10 @@ func installedPackageVersion(ctx context.Context, tool, pkg string) (string, boo
 	var cmd *exec.Cmd
 	switch tool {
 	case "apt-get":
-		cmd = exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${Version}", pkg)
+		// Status first: a removed package with leftover config files
+		// still answers dpkg-query, so version alone cannot prove
+		// installed (or, for uninstall, removed).
+		cmd = exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", pkg)
 	case "dnf":
 		cmd = exec.CommandContext(ctx, "rpm", "-q", "--queryformat", "%{VERSION}-%{RELEASE}", pkg)
 	default:
@@ -149,11 +152,17 @@ func installedPackageVersion(ctx context.Context, tool, pkg string) (string, boo
 	if err != nil {
 		return "", false
 	}
-	ver := strings.TrimSpace(string(out))
-	if ver == "" {
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if tool == "apt-get" {
+		if len(fields) < 2 || fields[0] != "installed" {
+			return "", false
+		}
+		return fields[1], true
+	}
+	if len(fields) == 0 {
 		return "", false
 	}
-	return ver, true
+	return fields[0], true
 }
 
 // deployDarwinPackage upgrades one Homebrew formula. macOS system

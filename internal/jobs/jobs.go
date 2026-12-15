@@ -28,6 +28,7 @@ var AllowedTypes = map[string]bool{
 	"config_apply":      true,
 	"patch_deploy":      true,
 	"app_deploy":        true,
+	"app_uninstall":     true,
 	"diagnostics":       true,
 	"vuln_scan":         true,
 	"misconfig_scan":    true,
@@ -68,6 +69,7 @@ var allowedKeys = map[string]map[string]bool{
 	"config_apply":      {"settings": true, "policy_id": true},
 	"patch_deploy":      {"patch_id": true, "package": true, "package_name": true, "kb_id": true, "title": true},
 	"app_deploy":        {"package": true, "package_name": true, "app_package_id": true, "title": true},
+	"app_uninstall":     {"package": true, "package_name": true, "app_package_id": true, "title": true},
 	"diagnostics":       {},
 	"vuln_scan":         {"verify_finding_id": true},
 	"misconfig_scan":    {"verify_finding_id": true},
@@ -235,13 +237,13 @@ func validateTypedFields(jobType string, payload map[string]json.RawMessage) err
 				return fmt.Errorf("policy_id %q is not a UUID", id)
 			}
 		}
-	case "app_deploy":
+	case "app_deploy", "app_uninstall":
 		pkg, _ := getString("package")
 		if alt, ok := getString("package_name"); ok && pkg == "" {
 			pkg = alt
 		}
 		if pkg == "" {
-			return fmt.Errorf("app_deploy requires a package name")
+			return fmt.Errorf("%s requires a package name", jobType)
 		}
 		if !validPackageName(pkg) {
 			return fmt.Errorf("package %q is not a valid package name", pkg)
@@ -354,6 +356,15 @@ func (e *Executor) Execute(ctx context.Context, job *client.Job) Result {
 		return Result{Status: "succeeded", Output: out}
 	case "app_deploy":
 		out, err := DeployApp(ctx, payload)
+		if err != nil {
+			if out != nil {
+				return Result{Status: "failed", Output: out, Error: err.Error()}
+			}
+			return Result{Status: "failed", Error: err.Error()}
+		}
+		return Result{Status: "succeeded", Output: out}
+	case "app_uninstall":
+		out, err := UninstallApp(ctx, payload)
 		if err != nil {
 			if out != nil {
 				return Result{Status: "failed", Output: out, Error: err.Error()}

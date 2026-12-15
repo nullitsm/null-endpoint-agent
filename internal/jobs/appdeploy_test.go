@@ -98,3 +98,36 @@ func TestExecutorDiagnosticsUsesInjectedCollector(t *testing.T) {
 		t.Fatal("expected the injected collector to be used")
 	}
 }
+
+func TestValidateAppUninstallShapes(t *testing.T) {
+	if err := Validate(job("app_uninstall", `{"package": "curl", "app_package_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}`)); err != nil {
+		t.Fatalf("valid app_uninstall must validate: %v", err)
+	}
+	if err := Validate(job("app_uninstall", `{}`)); err == nil {
+		t.Fatal("app_uninstall without a package name must be rejected")
+	}
+	if err := Validate(job("app_uninstall", `{"package": "curl; rm -rf /"}`)); err == nil {
+		t.Fatal("app_uninstall with shell metacharacters must be rejected")
+	}
+	if err := Validate(job("app_uninstall", `{"package": "--purge"}`)); err == nil {
+		t.Fatal("app_uninstall with a leading-dash package must be rejected")
+	}
+	if err := Validate(job("app_uninstall", `{"package": "curl", "purge": true}`)); err == nil {
+		t.Fatal("app_uninstall with an extra payload key must be rejected")
+	}
+}
+
+func TestUninstallAppWithoutPackageFailsHonestly(t *testing.T) {
+	out, err := UninstallApp(context.Background(), map[string]interface{}{
+		"app_package_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+	})
+	if err == nil {
+		t.Fatal("expected UninstallApp to fail without a package name")
+	}
+	if out == nil || out.Status != "failed" {
+		t.Fatalf("expected failed output, got %+v", out)
+	}
+	if !strings.Contains(out.Detail, "no package was removed") {
+		t.Fatalf("expected honest detail, got %q", out.Detail)
+	}
+}

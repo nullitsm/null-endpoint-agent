@@ -115,3 +115,105 @@ func installPackage(ctx context.Context, pkg string) (string, error) {
 		return "", fmt.Errorf("app_deploy not supported on %s", runtime.GOOS)
 	}
 }
+
+// AppUninstallOutput is the app_uninstall job output
+// (app_distribution_service.apply_app_uninstall_result consumes it).
+type AppUninstallOutput struct {
+	AppPackageID string `json:"app_package_id"`
+	Package      string `json:"package,omitempty"`
+	Status       string `json:"status"` // uninstalled | failed
+	Detail       string `json:"detail,omitempty"`
+}
+
+// UninstallApp removes the application package named in the payload.
+//
+// Mirror of DeployApp: the payload must carry the package name plus
+// the app_package_id UUID. Removal goes through the OS package
+// manager (apt-get remove / dnf remove on Linux, brew uninstall on
+// macOS) as a single argv element, never through a shell, and is
+// verified afterwards by querying that the package is no longer
+// installed. Configuration files are left in place (remove, not
+// purge): uninstalling an application must not silently destroy its
+// configuration. A package that was not installed to begin with is
+// reported uninstalled with that stated plainly. Windows fails
+// honestly, same as app_deploy.
+func UninstallApp(ctx context.Context, payload map[string]interface{}) (*AppUninstallOutput, error) {
+	appPackageID := payloadString(payload, "app_package_id")
+	pkg := payloadString(payload, "package", "package_name")
+	if pkg == "" {
+		return &AppUninstallOutput{
+			AppPackageID: appPackageID,
+			Status:       "failed",
+			Detail: "app_package_id " + appPackageID + " cannot be resolved to a package name: " +
+				"the server sends only the package UUID and the agent has no package-lookup endpoint; " +
+				"no package was removed",
+		}, fmt.Errorf("app package %s cannot be resolved to a package name", appPackageID)
+	}
+	detail, err := removePackage(ctx, pkg)
+	if err != nil {
+		return &AppUninstallOutput{
+			AppPackageID: appPackageID,
+			Package:      pkg,
+			Status:       "failed",
+			Detail:       err.Error(),
+		}, err
+	}
+	return &AppUninstallOutput{
+		AppPackageID: appPackageID,
+		Package:      pkg,
+		Status:       "uninstalled",
+		Detail:       detail,
+	}, nil
+}
+
+// removePackage removes exactly one package via the OS package
+// manager and verifies it is no longer installed afterwards. The
+// package name was validated by Validate; it is passed as a single
+// argv element, never through a shell.
+func removePackage(ctx context.Context, pkg string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	switch runtime.GOOS {
+	case "linux":
+		var tool string
+		if _, err := exec.LookPath("apt-get"); err == nil {
+			tool = "apt-get"
+		} else if _, err := exec.LookPath("dnf"); err == nil {
+			tool = "dnf"
+		} else {
+			return "", fmt.Errorf("no supported package manager found (looked for apt-get, dnf)")
+		}
+		if _, installed := installedPackageVersion(ctx, tool, pkg); !installed {
+			return "package " + pkg + " was not installed; nothing was removed", nil
+		}
+		cmd := exec.CommandContext(ctx, tool, "remove", "-y", pkg)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("%s remove failed for package %s: %s", tool, pkg, strings.TrimSpace(lastLines(string(out), 5)))
+		}
+		if _, installed := installedPackageVersion(ctx, tool, pkg); installed {
+			return "", fmt.Errorf("%s reported success for package %s but it is still installed afterwards; no package was removed", tool, pkg)
+		}
+		return "package " + pkg + " removed and verified absent (configuration files left in place)", nil
+	case "darwin":
+		if _, err := exec.LookPath("brew"); err != nil {
+			return "", fmt.Errorf("Homebrew is not installed; cannot remove package %s", pkg)
+		}
+		if err := exec.CommandContext(ctx, "brew", "list", "--versions", pkg).Run(); err != nil {
+			return "package " + pkg + " was not installed; nothing was removed", nil
+		}
+		cmd := exec.CommandContext(ctx, "brew", "uninstall", pkg)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("brew uninstall failed for package %s: %s", pkg, strings.TrimSpace(lastLines(string(out), 5)))
+		}
+		if err := exec.CommandContext(ctx, "brew", "list", "--versions", pkg).Run(); err == nil {
+			return "", fmt.Errorf("brew reported success for package %s but it is still installed afterwards; no package was removed", pkg)
+		}
+		return "package " + pkg + " removed and verified absent", nil
+	case "windows":
+		return "", fmt.Errorf("app_uninstall not supported on Windows from this payload: removing a package requires its uninstaller, which the job payload does not carry; no package was removed")
+	default:
+		return "", fmt.Errorf("app_uninstall not supported on %s", runtime.GOOS)
+	}
+}
