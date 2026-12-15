@@ -150,6 +150,27 @@ func (r *Runner) heartbeat(ctx context.Context) (*client.HeartbeatResponse, erro
 		LastSeenAt:   time.Now().UTC().Format(time.RFC3339),
 		IPAddress:    collect.PrimaryIPv4(),
 	}
+	// DEX-lite: attach a utilization sample when this platform can
+	// genuinely measure at least one metric. A nil sample means
+	// nothing could be measured; the heartbeat carries no sample
+	// rather than a fabricated one. Sampling failure never blocks
+	// the heartbeat itself.
+	if sample := collect.SampleUtilization(); sample != nil {
+		req.Utilization = &client.UtilizationSample{
+			SampledAt:         sample.SampledAt.Format(time.RFC3339),
+			CPUPercent:        sample.CPUPercent,
+			MemoryPercent:     sample.MemoryPercent,
+			MemoryTotalMB:     sample.MemoryTotalMB,
+			MemoryAvailableMB: sample.MemoryAvailableMB,
+			DiskPercent:       sample.DiskPercent,
+			DiskMountPoint:    sample.DiskMountPoint,
+			DiskTotalMB:       sample.DiskTotalMB,
+			DiskFreeMB:        sample.DiskFreeMB,
+			SampleWindowMS:    sample.SampleWindowMS,
+			Source:            sample.Source,
+			Unsupported:       sample.Unsupported,
+		}
+	}
 	hb, err := r.Client.Heartbeat(ctx, r.cfg.DeviceID, r.creds.DeviceToken, req)
 	if err != nil {
 		if errors.Is(err, client.ErrUnauthorized) {
