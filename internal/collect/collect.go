@@ -73,15 +73,61 @@ type Service struct {
 	Status string `json:"status"`
 }
 
-// Inventory is the full §9.4 submission: exactly the six top-level
+// SectionCompleteness is one section's collection record. State is
+// "complete" (the collector enumerated the whole section),
+// "truncated" (the cap cut the list; ObservedTotal is the exact
+// count when the collector could count past the cap, nil when it
+// only probed one past the cap), or "unavailable" (collection
+// failed; the empty list means nothing could be read, never that
+// nothing exists). Caps are aligned at or below the backend ingest
+// limit (5000 per section) so a capped list can never reject the
+// whole submission.
+type SectionCompleteness struct {
+	State         string `json:"state"`
+	Reported      int    `json:"reported"`
+	ObservedTotal *int   `json:"observed_total"`
+	Cap           int    `json:"cap"`
+}
+
+// Completeness carries the software and services collection records.
+type Completeness struct {
+	Software SectionCompleteness `json:"software"`
+	Services SectionCompleteness `json:"services"`
+}
+
+// completeSection, truncatedSection, and unavailableSection build
+// the record for a collected list. observed is the exact total the
+// collector counted, or -1 when only a cap-plus-one probe ran.
+func sectionCompleteness(reported, observed, capN int) SectionCompleteness {
+	rec := SectionCompleteness{Reported: reported, Cap: capN}
+	switch {
+	case observed < 0:
+		// Probe found at least one entry past the cap.
+		rec.State = "truncated"
+	case observed > reported:
+		rec.State = "truncated"
+		rec.ObservedTotal = &observed
+	default:
+		rec.State = "complete"
+		rec.ObservedTotal = &observed
+	}
+	return rec
+}
+
+func unavailableSection(capN int) SectionCompleteness {
+	return SectionCompleteness{State: "unavailable", Reported: 0, Cap: capN}
+}
+
+// Inventory is the full §9.4 submission: exactly the top-level
 // sections the backend accepts (extra sections are rejected with 422).
 type Inventory struct {
-	CollectedAt time.Time  `json:"collected_at"`
-	OS          OSInfo     `json:"os"`
-	Hardware    Hardware   `json:"hardware"`
-	Network     Network    `json:"network"`
-	Software    []Software `json:"software"`
-	Services    []Service  `json:"services"`
+	CollectedAt  time.Time    `json:"collected_at"`
+	OS           OSInfo       `json:"os"`
+	Hardware     Hardware     `json:"hardware"`
+	Network      Network      `json:"network"`
+	Software     []Software   `json:"software"`
+	Services     []Service    `json:"services"`
+	Completeness Completeness `json:"completeness"`
 }
 
 // DeviceIdentity returns the device description used at enrollment:
@@ -100,6 +146,8 @@ func DeviceIdentity() (hostname, osName, osVersion, arch, serial string) {
 // all could be collected.
 func Collect() (*Inventory, error) {
 	ifaces, macs := networkInterfaces()
+	software, softwareCompleteness := softwareList()
+	services, servicesCompleteness := servicesList()
 	inv := &Inventory{
 		CollectedAt: time.Now().UTC(),
 		OS: OSInfo{
@@ -122,8 +170,12 @@ func Collect() (*Inventory, error) {
 			Interfaces:   ifaces,
 			MACAddresses: macs,
 		},
-		Software: softwareList(),
-		Services: servicesList(),
+		Software: software,
+		Services: services,
+		Completeness: Completeness{
+			Software: softwareCompleteness,
+			Services: servicesCompleteness,
+		},
 	}
 	if inv.Software == nil {
 		inv.Software = []Software{}

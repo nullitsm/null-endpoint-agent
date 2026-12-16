@@ -108,20 +108,33 @@ func disks() []Disk {
 	return list
 }
 
+// SoftwareCap is the macOS software collection cap (bundle version
+// reads are one subprocess per app, so the cap stays low and is
+// disclosed through the completeness record). ServicesCap caps the
+// services list. Both sit below the backend ingest limit (5000).
+const (
+	SoftwareCap = 200
+	ServicesCap = 500
+)
+
 // softwareList lists .app bundles in /Applications with their bundle
-// version when the Info.plist reports one. Capped at 200 apps.
-func softwareList() []Software {
+// version when the Info.plist reports one, capped at SoftwareCap.
+// Every bundle is counted, so a truncated list records its exact
+// observed total; version reads run only for reported entries.
+func softwareList() ([]Software, SectionCompleteness) {
 	entries, err := os.ReadDir("/Applications")
 	if err != nil {
-		return nil
+		return nil, unavailableSection(SoftwareCap)
 	}
 	list := []Software{}
+	observed := 0
 	for _, e := range entries {
-		if len(list) >= 200 {
-			break
-		}
 		name := e.Name()
 		if !strings.HasSuffix(name, ".app") {
+			continue
+		}
+		observed++
+		if len(list) >= SoftwareCap {
 			continue
 		}
 		app := strings.TrimSuffix(name, ".app")
@@ -132,24 +145,32 @@ func softwareList() []Software {
 		}
 		list = append(list, Software{Name: app, Version: version, Vendor: "Apple App Store / installed app"})
 	}
-	return list
+	return list, sectionCompleteness(len(list), observed, SoftwareCap)
 }
 
 // servicesList lists launchd jobs and whether they are currently
-// running (a PID column of "-" means not running).
-func servicesList() []Service {
+// running (a PID column of "-" means not running), capped at
+// ServicesCap with the exact observed total recorded.
+func servicesList() ([]Service, SectionCompleteness) {
 	out, err := runCmd("launchctl", "list")
 	if err != nil {
-		return nil
+		return nil, unavailableSection(ServicesCap)
 	}
+	list, observed := parseLaunchctlList(out, ServicesCap)
+	return list, sectionCompleteness(len(list), observed, ServicesCap)
+}
+
+func parseLaunchctlList(out string, capN int) ([]Service, int) {
 	list := []Service{}
+	observed := 0
 	for _, line := range strings.Split(out, "\n") {
-		if len(list) >= 500 {
-			break
-		}
 		fields := strings.Fields(line)
 		// "PID Status Label"
 		if len(fields) < 3 || fields[0] == "PID" {
+			continue
+		}
+		observed++
+		if len(list) >= capN {
 			continue
 		}
 		status := "stopped"
@@ -158,5 +179,5 @@ func servicesList() []Service {
 		}
 		list = append(list, Service{Name: fields[2], Status: status})
 	}
-	return list
+	return list, observed
 }

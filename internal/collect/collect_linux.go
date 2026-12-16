@@ -149,24 +149,34 @@ func disks() []Disk {
 	return out
 }
 
+// SoftwareCap is the Linux software collection cap, aligned to the
+// backend ingest limit (5000). ServicesCap caps the services list.
+const (
+	SoftwareCap = 5000
+	ServicesCap = 500
+)
+
 // softwareList lists installed packages via dpkg (Debian/Ubuntu) or rpm
-// (RHEL/Fedora). Output is capped at 10,000 entries.
-func softwareList() []Software {
+// (RHEL/Fedora), capped at SoftwareCap with the exact observed total
+// recorded so a truncated list is never read as complete.
+func softwareList() ([]Software, SectionCompleteness) {
 	if out, err := runCmd("dpkg-query", "-W", "-f=${Package}\t${Version}\n"); err == nil {
-		return parseTabSeparated(out, 10000)
+		list, observed := parseTabSeparated(out, SoftwareCap)
+		return list, sectionCompleteness(len(list), observed, SoftwareCap)
 	}
 	if out, err := runCmd("rpm", "-qa", "--queryformat", "%{NAME}\t%{VERSION}-%{RELEASE}\n"); err == nil {
-		return parseTabSeparated(out, 10000)
+		list, observed := parseTabSeparated(out, SoftwareCap)
+		return list, sectionCompleteness(len(list), observed, SoftwareCap)
 	}
-	return nil
+	return nil, unavailableSection(SoftwareCap)
 }
 
-func parseTabSeparated(out string, capN int) []Software {
+// parseTabSeparated parses "name\tversion" rows, keeping at most capN
+// entries and counting every valid row as the observed total.
+func parseTabSeparated(out string, capN int) ([]Software, int) {
 	list := []Software{}
+	observed := 0
 	for _, line := range strings.Split(out, "\n") {
-		if len(list) >= capN {
-			break
-		}
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -179,29 +189,40 @@ func parseTabSeparated(out string, capN int) []Software {
 		if name == "" {
 			continue
 		}
-		list = append(list, Software{Name: name, Version: strings.TrimSpace(version)})
+		observed++
+		if len(list) < capN {
+			list = append(list, Software{Name: name, Version: strings.TrimSpace(version)})
+		}
 	}
-	return list
+	return list, observed
 }
 
-// servicesList lists systemd services and their state. Empty when
-// systemd is not present (e.g. containers).
-func servicesList() []Service {
+// servicesList lists systemd services and their state, capped at
+// ServicesCap with the exact observed total recorded. Unavailable
+// when systemd is not present (e.g. containers): the empty list then
+// means nothing could be read, not that no services exist.
+func servicesList() ([]Service, SectionCompleteness) {
 	out, err := runCmd("systemctl", "list-units", "--type=service", "--all", "--no-legend", "--no-pager", "--plain")
 	if err != nil {
-		return nil
+		return nil, unavailableSection(ServicesCap)
 	}
+	list, observed := parseSystemdServices(out, ServicesCap)
+	return list, sectionCompleteness(len(list), observed, ServicesCap)
+}
+
+func parseSystemdServices(out string, capN int) ([]Service, int) {
 	list := []Service{}
+	observed := 0
 	for _, line := range strings.Split(out, "\n") {
-		if len(list) >= 500 {
-			break
-		}
 		fields := strings.Fields(line)
 		// "name.service loaded active running Description..."
 		if len(fields) < 4 || !strings.HasSuffix(fields[0], ".service") {
 			continue
 		}
-		list = append(list, Service{Name: strings.TrimSuffix(fields[0], ".service"), Status: fields[3]})
+		observed++
+		if len(list) < capN {
+			list = append(list, Service{Name: strings.TrimSuffix(fields[0], ".service"), Status: fields[3]})
+		}
 	}
-	return list
+	return list, observed
 }
