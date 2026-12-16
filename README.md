@@ -4,7 +4,7 @@ The NULL ITSM endpoint agent (Go). It enrolls a device with a one-time
 enrollment token, then reports heartbeats and real inventory to the NULL
 backend and executes allowlisted jobs. Implements
 [API_CONTRACT.md §9](https://github.com/nullitsm/null-itsm-api/blob/main/docs/API_CONTRACT.md)
-(`null-itsm-api/docs/API_CONTRACT.md`, lines 912-1041).
+(`null-itsm-api/docs/API_CONTRACT.md`, section 9).
 
 **Real data only.** The agent never invents inventory, scan results, or
 findings: it reports only what the device actually observed. An empty
@@ -19,7 +19,7 @@ scan result is a valid honest result. NULL branding only, never NEXUS.
 | Heartbeat | `POST .../heartbeat` at start and every 30 minutes; response `pending_jobs` drives job polling. Carries an optional DEX-lite utilization sample (CPU, memory, fullest disk percent, and battery) measured at heartbeat time: Linux from `/proc/stat` over 250ms and `/proc/meminfo`, macOS from the second `top -l 2` sample and a documented vm_stat approximation, Windows from CIM `LoadPercentage` (instantaneous) and operating-system memory. Battery: macOS `pmset -g batt` plus `ioreg` health/cycles when reported, Linux `/sys/class/power_supply/BAT*`, Windows CIM `Win32_Battery`; a platform reporting no battery sends `battery_present: false`, never 0 percent, and health is sent only when the platform reports full-charge and design capacity. A metric that cannot be measured is omitted and named in `unsupported`, never sent as zero; when nothing can be measured the heartbeat carries no sample. Point samples on a 30-minute cadence, not a live feed |
 | Inventory | `POST .../inventory` on enrollment, on start, and at most hourly. Exactly the six sections the backend accepts (`collected_at`, `os`, `hardware`, `network`, `software`, `services`); anything else is rejected server-side |
 | Jobs | `GET .../jobs/next` after each heartbeat; results via `POST .../jobs/{job_id}/result` with `succeeded` / `failed` / `rejected` |
-| Updates | `GET /api/v1/agents/updates/check`; a download is SHA-256 verified (and signature-verified when a signature is present) before anything is installed. Nothing is installed unless offered through this endpoint. The backend currently always reports no update (no artifact storage) |
+| Updates | `GET /api/v1/agents/updates/check`; a download is SHA-256 verified (and signature-verified when a signature is present) before anything is installed. Nothing is installed unless offered through this endpoint. The backend reports an update only when a newer active release with a stored, signed artifact exists for the agent OS and arch; otherwise it reports no update |
 
 ## Job allowlist (hard rule)
 
@@ -47,16 +47,15 @@ lists, never through a shell.
   package manager (`apt-get install -y --only-upgrade <pkg>` /
   `dnf install -y <pkg>` / `brew upgrade <pkg>`). Output
   `{"patch_id": str, "status": "installed" | "failed", "detail"?: str}`.
-  **Known contract gap:** the backend currently issues this job with
-  only `{"patch_id": "<uuid>"}` and no package name, KB, or title, and
-  the agent has no patch-lookup endpoint it may call. A UUID cannot be
-  resolved to an installable package, so a payload with only `patch_id`
-  is reported `failed` with a detail explaining that, and nothing is
-  installed. If the payload also carries a validated `package` /
-  `package_name`, that exact package is installed. The backend should
-  enrich the payload (package name / KB / title) for this job type to
-  become executable. Windows cannot install a KB from this payload at
-  all (it needs the update file) and reports `failed` with that detail.
+  The backend enriches the payload from the patch record: `package`
+  when an installable package name is known, plus `kb_id` and `title`
+  when recorded. A payload with only `patch_id` (no package name)
+  cannot be resolved to an installable package, so it is reported
+  `failed` with a detail explaining that, and nothing is installed.
+  When the payload carries a validated `package` / `package_name`,
+  that exact package is installed. Windows cannot install a KB from
+  this payload at all (it needs the update file) and reports `failed`
+  with that detail.
 - **vuln_scan**: lightweight real local checks only, see
   [`docs/VULN_CHECKS.md`](docs/VULN_CHECKS.md). Output
   `{"results": [{host, cve_id?, plugin_name?, plugin_output?, severity}]}`.
@@ -185,8 +184,10 @@ other host is refused.
   verified against a mock HTTP server in the tests (including a full
   `RunOnce` cycle with a real `apt` patch scan on this VM). A separate
   testing pass should do the live-backend E2E.
-- `patch_deploy` with a bare `patch_id` cannot install anything (see
-  the contract gap above); needs the backend to enrich the payload.
+- `patch_deploy` with a bare `patch_id` and no enriched package name
+  cannot install anything; the backend enriches the payload from the
+  patch record when a package name is known, and a bare payload is
+  reported `failed` honestly.
 - macOS (`softwareupdate`, `brew`) and Windows (UpdateSearcher COM,
   `wmic`, `sc query`) paths are implemented but **untested on real
   macOS/Windows hosts**; only their parsers have unit tests (fixtures).
