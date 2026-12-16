@@ -227,12 +227,12 @@ func TestWindowsChromeSafeBrowsing(t *testing.T) {
 	}
 }
 
-// The Windows check registry is complete: 7 checks, all with stable
+// The Windows check registry is complete: 8 checks, all with stable
 // ids, severities, and remediations.
 func TestWindowsCheckRegistry(t *testing.T) {
 	checks := windowsMisconfigChecks()
-	if len(checks) != 7 {
-		t.Fatalf("expected 7 Windows checks, got %d", len(checks))
+	if len(checks) != 8 {
+		t.Fatalf("expected 8 Windows checks, got %d", len(checks))
 	}
 	seen := map[string]bool{}
 	for _, c := range checks {
@@ -240,5 +240,89 @@ func TestWindowsCheckRegistry(t *testing.T) {
 			t.Fatalf("bad or duplicate check id %q", c.id)
 		}
 		seen[c.id] = true
+	}
+}
+
+// --- BitLocker ---------------------------------------------------------------
+// Fixture output below is synthetic, shaped like the pipe-delimited
+// lines the check's Get-BitLockerVolume command prints. It is not a
+// measurement from a real Windows host.
+
+const bitlockerCmdKey = `powershell -NoProfile -Command Get-BitLockerVolume | ForEach-Object { "$($_.MountPoint)|$($_.VolumeStatus)|$($_.ProtectionStatus)|$($_.EncryptionPercentage)" }`
+
+func TestParseBitLockerVolumes(t *testing.T) {
+	volumes, ok := parseBitLockerVolumes("C:|FullyEncrypted|On|100\nD:|FullyDecrypted|Off|0\n")
+	if !ok || len(volumes) != 2 {
+		t.Fatalf("expected 2 volumes, got %+v (ok=%v)", volumes, ok)
+	}
+	if volumes[0].mountPoint != "C:" || volumes[0].volumeStatus != "FullyEncrypted" ||
+		volumes[0].protectionStatus != "On" || volumes[0].encryptionPercentage != 100 {
+		t.Fatalf("bad first volume: %+v", volumes[0])
+	}
+	if _, ok := parseBitLockerVolumes(""); ok {
+		t.Fatal("expected ok=false for empty output")
+	}
+	if _, ok := parseBitLockerVolumes("Get-BitLockerVolume : The term is not recognized\n"); ok {
+		t.Fatal("expected ok=false for unparseable output")
+	}
+}
+
+func TestWindowsBitLocker(t *testing.T) {
+	// Fully encrypted with protection on: pass.
+	env := fixtureWindowsEnv(map[string]string{bitlockerCmdKey: "C:|FullyEncrypted|On|100\n"})
+	if f := env.checkBitLocker(context.Background()); f != nil {
+		t.Fatalf("expected no finding when BitLocker is on, got %+v", f)
+	}
+	// Fully decrypted, protection off: high finding naming the volume.
+	env = fixtureWindowsEnv(map[string]string{bitlockerCmdKey: "C:|FullyDecrypted|Off|0\n"})
+	f := env.checkBitLocker(context.Background())
+	if f == nil || f.CheckID != "win-bitlocker-not-enabled" || f.Severity != "high" {
+		t.Fatalf("expected high BitLocker finding, got %+v", f)
+	}
+	if !strings.Contains(f.Evidence, "C:") || !strings.Contains(f.Evidence, "FullyDecrypted") {
+		t.Fatalf("evidence must name the volume and state, got %q", f.Evidence)
+	}
+	if !strings.Contains(f.Remediation, "does not enable BitLocker or manage recovery keys") {
+		t.Fatalf("remediation must state detection only, got %q", f.Remediation)
+	}
+	if strings.Contains(f.Title+f.Evidence+f.Remediation, "—") {
+		t.Fatalf("finding copy must not contain em dashes: %+v", f)
+	}
+	// Encrypted but protection off (suspended, clear key): high.
+	env = fixtureWindowsEnv(map[string]string{bitlockerCmdKey: "C:|FullyEncrypted|Off|100\n"})
+	if f := env.checkBitLocker(context.Background()); f == nil || f.Severity != "high" {
+		t.Fatalf("expected high finding for protection off, got %+v", f)
+	}
+	// One protected volume and one not: finding names only the bad one.
+	env = fixtureWindowsEnv(map[string]string{bitlockerCmdKey: "C:|FullyEncrypted|On|100\nD:|FullyDecrypted|Off|0\n"})
+	f = env.checkBitLocker(context.Background())
+	if f == nil || !strings.Contains(f.Evidence, "D:") || strings.Contains(f.Evidence, "C:") {
+		t.Fatalf("evidence must name only the unprotected volume, got %+v", f)
+	}
+	// Encryption in progress with protection on: medium, not a pass.
+	env = fixtureWindowsEnv(map[string]string{bitlockerCmdKey: "C:|EncryptionInProgress|On|42\n"})
+	if f := env.checkBitLocker(context.Background()); f == nil || f.Severity != "medium" ||
+		!strings.Contains(f.Title, "in progress") {
+		t.Fatalf("expected medium in-progress finding, got %+v", f)
+	}
+	// Unknown protection status: unknown finding, never compliant.
+	env = fixtureWindowsEnv(map[string]string{bitlockerCmdKey: "C:|FullyEncrypted|Unknown|100\n"})
+	f = env.checkBitLocker(context.Background())
+	if f == nil || !strings.Contains(f.Title, "could not be verified") ||
+		!strings.Contains(f.Evidence, "unknown, not compliant") {
+		t.Fatalf("expected unknown-state finding, got %+v", f)
+	}
+	// Cannot run (module absent / not elevated): unknown, never compliant.
+	env = fixtureWindowsEnv(map[string]string{})
+	f = env.checkBitLocker(context.Background())
+	if f == nil || f.Severity != "medium" || !strings.Contains(f.Title, "could not be verified") ||
+		!strings.Contains(f.Evidence, "unknown, not compliant") {
+		t.Fatalf("expected unknown-state finding when the command fails, got %+v", f)
+	}
+	// Unparseable output: unknown, never compliant.
+	env = fixtureWindowsEnv(map[string]string{bitlockerCmdKey: "unexpected output\n"})
+	f = env.checkBitLocker(context.Background())
+	if f == nil || !strings.Contains(f.Title, "could not be verified") {
+		t.Fatalf("expected unknown-state finding for unparseable output, got %+v", f)
 	}
 }

@@ -10,10 +10,19 @@
 // (see configapply.go), and only a verification scan can mark the
 // finding verified.
 //
-// Linux checks run on Linux (see misconfig_linux.go); Windows checks
-// run on Windows (see misconfig_windows.go). Each check's parsing is
+// Linux checks run on Linux (misconfig_linuxchecks.go), Windows
+// checks on Windows (misconfig_winchecks.go), and macOS checks on
+// darwin (misconfig_darwinchecks.go). Each check's parsing is
 // factored into a pure function over fixture text so the checks are
 // unit-testable on any OS; see docs/MISCONFIG_CHECKS.md for the list.
+//
+// The disk-encryption and USB posture checks are detection only:
+// NULL reports the state it detected and never enables encryption,
+// manages keys, or restricts USB devices. When one of those checks
+// cannot run or cannot parse its signal, it reports a
+// "could not be verified" finding (the pattern the Linux firewall
+// check already uses for unreadable state) so an unknown state is
+// never read as compliant. Those checks have no deployable setting.
 package jobs
 
 import (
@@ -28,7 +37,7 @@ type MisconfigFinding struct {
 	Title       string `json:"title"`
 	Severity    string `json:"severity"` // critical | high | medium | low
 	Category    string `json:"category"`
-	OSFamily    string `json:"os_family"` // linux | windows
+	OSFamily    string `json:"os_family"` // linux | windows | darwin
 	Evidence    string `json:"evidence"`
 	Remediation string `json:"remediation"`
 }
@@ -55,10 +64,13 @@ type misconfigCheck struct {
 // RunMisconfigScan runs every check applicable to this OS and returns
 // the findings. It never returns an error for a host with no findings
 // or for an unsupported OS: an empty findings list is an honest
-// result. Individual check failures (a file that cannot be read, a
-// command that is missing) are treated as "check does not apply" so
-// one unreadable file cannot fail the whole scan; the scan output
-// carries the number of checks that actually ran.
+// result. Most individual check failures (a file that cannot be
+// read, a command that is missing) are treated as "check does not
+// apply" so one unreadable file cannot fail the whole scan; the
+// disk-encryption and USB posture checks instead report a
+// "could not be verified" finding when their state is unknown, so
+// unknown is never presented as compliant. The scan output carries
+// the number of checks that actually ran.
 func RunMisconfigScan(ctx context.Context, hostname string) (*MisconfigScanOutput, error) {
 	if hostname == "" {
 		hostname = "localhost"
@@ -75,6 +87,8 @@ func RunMisconfigScan(ctx context.Context, hostname string) (*MisconfigScanOutpu
 		checks = linuxMisconfigChecks()
 	case "windows":
 		checks = windowsMisconfigChecks()
+	case "darwin":
+		checks = darwinMisconfigChecks()
 	default:
 		out.Note = "misconfig_scan has no checks for " + runtime.GOOS + "; no findings reported"
 		return out, nil

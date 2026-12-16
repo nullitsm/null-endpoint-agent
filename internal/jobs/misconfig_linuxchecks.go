@@ -25,6 +25,8 @@ func linuxMisconfigChecks() []misconfigCheck {
 		{"linux-password-max-age", func(ctx context.Context) *MisconfigFinding { return env.checkPasswordMaxAge(ctx) }},
 		{"linux-risky-listening-service", func(ctx context.Context) *MisconfigFinding { return env.checkRiskyListening(ctx) }},
 		{"linux-webserver-info-disclosure", func(ctx context.Context) *MisconfigFinding { return env.checkWebserverInfoDisclosure(ctx) }},
+		{"linux-disk-encryption-not-detected", func(ctx context.Context) *MisconfigFinding { return env.checkDiskEncryption(ctx) }},
+		{"linux-usb-storage-enabled", func(ctx context.Context) *MisconfigFinding { return env.checkUSBStorage(ctx) }},
 	}
 }
 
@@ -483,4 +485,250 @@ func lastNginxDirective(text, directive string) (string, bool) {
 		}
 	}
 	return val, ok
+}
+
+// --- disk encryption (LUKS) --------------------------------------------------
+
+// lsblkDevice is one row of `lsblk -P` pairs output.
+type lsblkDevice struct {
+	name       string
+	pkname     string // parent device name, "" for top-level devices
+	typ        string // disk | part | crypt | lvm | loop | ...
+	fstype     string // crypto_LUKS on a locked LUKS container
+	mountpoint string
+}
+
+// parseLSBLKPairs parses `lsblk -P -o NAME,PKNAME,TYPE,FSTYPE,MOUNTPOINT`
+// output, one device per line in KEY="value" form. The pairs form is
+// used because empty columns stay explicit instead of shifting
+// fields. ok is false when no device line parses, so empty or
+// garbled output is unknown, never compliant.
+func parseLSBLKPairs(out string) ([]lsblkDevice, bool) {
+	devices := []lsblkDevice{}
+	for _, line := range strings.Split(out, "\n") {
+		fields := parseLSBLKLine(strings.TrimSpace(line))
+		if fields["NAME"] == "" {
+			continue
+		}
+		devices = append(devices, lsblkDevice{
+			name:       fields["NAME"],
+			pkname:     fields["PKNAME"],
+			typ:        fields["TYPE"],
+			fstype:     fields["FSTYPE"],
+			mountpoint: fields["MOUNTPOINT"],
+		})
+	}
+	return devices, len(devices) > 0
+}
+
+// parseLSBLKLine extracts KEY="value" pairs from one lsblk -P line.
+// Values may contain spaces (mountpoints), so pairs are scanned by
+// their quotes rather than split on whitespace.
+func parseLSBLKLine(line string) map[string]string {
+	fields := map[string]string{}
+	for len(line) > 0 {
+		eq := strings.Index(line, `="`)
+		if eq <= 0 {
+			break
+		}
+		key := line[:eq]
+		if i := strings.LastIndex(key, " "); i >= 0 {
+			key = key[i+1:]
+		}
+		rest := line[eq+2:]
+		end := strings.Index(rest, `"`)
+		if end < 0 {
+			break
+		}
+		fields[key] = rest[:end]
+		line = strings.TrimSpace(rest[end+1:])
+	}
+	return fields
+}
+
+// checkDiskEncryption flags a host where lsblk detects no LUKS
+// encryption, or where LUKS exists but the root filesystem is not on
+// an encrypted (crypt) device. The signal is active block-device
+// state: a crypto_LUKS filesystem type or a crypt device-mapper
+// target in `lsblk -P` output, with PKNAME ancestry from the root
+// mount. Limits, stated in the finding copy: this detects LUKS
+// only. Other schemes (eCryptfs home encryption, ZFS native
+// encryption, self-encrypting drives) are not assessed, and a
+// crypttab entry alone is not treated as proof of encryption.
+// Detection only: NULL does not enable encryption or manage
+// passphrases or keys, and this check has no deployable setting.
+// When lsblk is missing, fails, or cannot be parsed, the state is
+// reported as unknown with a "could not be verified" finding, never
+// as compliant.
+func (e *linuxEnv) checkDiskEncryption(ctx context.Context) *MisconfigFinding {
+	const remediation = "Encrypt the disk with LUKS (for an existing root filesystem this usually means backing up and reinstalling with encryption enabled, or migrating the data to an encrypted volume), and store the passphrase or recovery key in your existing key-management system. NULL only detects this state; it does not enable encryption or manage passphrases or keys."
+	unknown := func(evidence string) *MisconfigFinding {
+		return finding("linux-disk-encryption-not-detected", "Disk encryption state could not be verified", "medium",
+			"data-security", evidence,
+			"Run lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINT on the host to confirm whether LUKS encryption is in use. "+remediation)
+	}
+	if _, err := e.lookPath("lsblk"); err != nil {
+		return unknown("lsblk is not available, so LUKS disk encryption could not be checked; whether the disk is encrypted is unknown, not compliant")
+	}
+	out, err := e.run(ctx, "lsblk", "-P", "-o", "NAME,PKNAME,TYPE,FSTYPE,MOUNTPOINT")
+	if err != nil {
+		return unknown("lsblk could not be run (" + firstLine(err.Error()) + "); whether the disk is encrypted is unknown, not compliant")
+	}
+	devices, ok := parseLSBLKPairs(out)
+	if !ok {
+		return unknown("lsblk output could not be parsed; whether the disk is encrypted is unknown, not compliant")
+	}
+	byName := map[string]lsblkDevice{}
+	luks := []string{}
+	var root *lsblkDevice
+	for i, d := range devices {
+		byName[d.name] = d
+		if d.fstype == "crypto_LUKS" || d.typ == "crypt" {
+			luks = append(luks, d.name)
+		}
+		if d.mountpoint == "/" {
+			root = &devices[i]
+		}
+	}
+	if len(luks) == 0 {
+		evidence := "lsblk detects no LUKS device (no crypto_LUKS filesystem and no crypt device-mapper target); NULL detected no LUKS disk encryption on this host. Other encryption schemes (eCryptfs, ZFS native encryption, self-encrypting drives) are not assessed by this check"
+		if root != nil {
+			evidence += "; the root filesystem is on " + root.name
+		}
+		return finding("linux-disk-encryption-not-detected", "No LUKS disk encryption detected", "high",
+			"data-security", evidence, remediation)
+	}
+	if root == nil {
+		return unknown("lsblk detects LUKS on " + strings.Join(luks, ", ") + " but no root filesystem mount appears in its output, so whether the root filesystem is encrypted is unknown, not compliant")
+	}
+	// Walk the root device's ancestry: root on a crypt target, or on
+	// an LVM volume whose parent chain reaches a crypt target, is
+	// encrypted at rest.
+	seen := map[string]bool{}
+	for d := root; d != nil && !seen[d.name]; {
+		seen[d.name] = true
+		if d.typ == "crypt" {
+			return nil
+		}
+		parent, exists := byName[d.pkname]
+		if !exists {
+			break
+		}
+		d = &parent
+	}
+	return finding("linux-disk-encryption-not-detected", "Root filesystem is not on a LUKS encrypted device", "high",
+		"data-security", "lsblk detects LUKS on "+strings.Join(luks, ", ")+" but the root filesystem is on "+root.name+", which has no crypt device in its ancestry; NULL detected LUKS elsewhere on this host, not under the root filesystem. Other encryption schemes (eCryptfs, ZFS native encryption, self-encrypting drives) are not assessed by this check",
+		remediation)
+}
+
+// --- USB storage ---------------------------------------------------------------
+
+// parseProcModulesLoaded reports whether module appears in
+// /proc/modules content (first field of a line). Kernel module names
+// use underscores; modprobe names may use hyphens, and the two are
+// equivalent.
+func parseProcModulesLoaded(procModules, module string) bool {
+	want := strings.ReplaceAll(module, "-", "_")
+	for _, line := range strings.Split(procModules, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && strings.ReplaceAll(fields[0], "-", "_") == want {
+			return true
+		}
+	}
+	return false
+}
+
+// parseModprobeUSBStorageRestricted reports whether modprobe config
+// text restricts the usb-storage module with a blacklist entry or an
+// install rule that runs a no-op (/bin/false or /bin/true), the
+// CIS-benchmark form of disabling USB mass storage.
+func parseModprobeUSBStorageRestricted(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		module := strings.ReplaceAll(fields[1], "-", "_")
+		if module != "usb_storage" {
+			continue
+		}
+		if fields[0] == "blacklist" {
+			return true
+		}
+		if fields[0] == "install" && len(fields) >= 3 &&
+			(fields[2] == "/bin/false" || fields[2] == "/bin/true") {
+			return true
+		}
+	}
+	return false
+}
+
+// modprobeConfigDirs are searched for a usb-storage restriction, in
+// the order modprobe itself reads them.
+var modprobeConfigDirs = []string{"/etc/modprobe.d", "/run/modprobe.d", "/usr/lib/modprobe.d", "/lib/modprobe.d"}
+
+// checkUSBStorage flags USB mass storage being permitted: the
+// usb_storage module is loaded, is built into the kernel, or has no
+// blacklist/install restriction in modprobe config so the kernel can
+// load it when a device is inserted (the Linux equivalent of the
+// Windows USBSTOR manual-start state). It passes only when a
+// restriction exists and the module is neither loaded nor built in.
+// Detection only: NULL does not restrict USB devices, and this check
+// has no deployable setting. When the state cannot be read
+// (/proc/modules unreadable, a modprobe config file unreadable), it
+// is reported as unknown with a "could not be verified" finding,
+// never as compliant.
+func (e *linuxEnv) checkUSBStorage(ctx context.Context) *MisconfigFinding {
+	const remediation = "Restrict USB mass storage by adding 'install usb-storage /bin/false' (or 'blacklist usb-storage') to a file in /etc/modprobe.d, unloading the usb_storage module, and approving only trusted devices where business need exists. NULL only detects this state; it does not restrict USB devices."
+	unknown := func(evidence string) *MisconfigFinding {
+		return finding("linux-usb-storage-enabled", "USB mass storage state could not be verified", "low",
+			"device-control", evidence,
+			"Check /proc/modules and /etc/modprobe.d on the host to confirm whether USB mass storage is restricted. "+remediation)
+	}
+	modules, err := e.readFile("/proc/modules")
+	if err != nil {
+		return unknown("/proc/modules could not be read (" + firstLine(err.Error()) + "); whether the usb_storage module is loaded is unknown, not compliant")
+	}
+	loaded := parseProcModulesLoaded(string(modules), "usb_storage")
+	// A usb_storage entry in /sys/module without a /proc/modules
+	// entry indicates the driver is built into the kernel, where a
+	// modprobe blacklist has no effect.
+	builtIn := false
+	if _, err := e.stat("/sys/module/usb_storage"); err == nil {
+		builtIn = !loaded
+	} else if !os.IsNotExist(err) {
+		return unknown("/sys/module/usb_storage could not be checked (" + firstLine(err.Error()) + "); whether USB mass storage is restricted is unknown, not compliant")
+	}
+	restrictedIn := ""
+	for _, dir := range modprobeConfigDirs {
+		matches, _ := e.glob(dir + "/*.conf")
+		for _, m := range matches {
+			data, err := e.readFile(m)
+			if err != nil {
+				return unknown("modprobe config " + m + " could not be read; whether USB mass storage is restricted is unknown, not compliant")
+			}
+			if restrictedIn == "" && parseModprobeUSBStorageRestricted(string(data)) {
+				restrictedIn = m
+			}
+		}
+	}
+	switch {
+	case loaded:
+		evidence := "/proc/modules lists usb_storage as loaded; USB mass storage devices can be mounted"
+		if restrictedIn != "" {
+			evidence += ", despite a restriction in " + restrictedIn + " (a blacklist does not unload an already-loaded module)"
+		}
+		return finding("linux-usb-storage-enabled", "USB mass storage driver is loaded", "medium",
+			"device-control", evidence, remediation)
+	case builtIn:
+		return finding("linux-usb-storage-enabled", "USB mass storage driver is built into the kernel", "medium",
+			"device-control", "usb_storage is present in /sys/module but not listed as a loadable module in /proc/modules, which indicates it is built into the kernel; a modprobe blacklist cannot disable it and USB mass storage devices can be mounted",
+			remediation)
+	case restrictedIn != "":
+		return nil
+	default:
+		return finding("linux-usb-storage-enabled", "USB mass storage is not restricted", "medium",
+			"device-control", "usb_storage is not currently loaded, but no blacklist or install restriction for it was found in "+strings.Join(modprobeConfigDirs, ", ")+"; the kernel can load the driver when a USB storage device is inserted",
+			remediation)
+	}
 }

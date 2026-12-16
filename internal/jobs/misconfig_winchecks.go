@@ -31,6 +31,7 @@ func windowsMisconfigChecks() []misconfigCheck {
 		{"win-kerberos-weak-encryption", func(ctx context.Context) *MisconfigFinding { return env.checkKerberosEncryption(ctx) }},
 		{"win-smbv1-enabled", func(ctx context.Context) *MisconfigFinding { return env.checkSMBv1(ctx) }},
 		{"win-chrome-safebrowsing-off", func(ctx context.Context) *MisconfigFinding { return env.checkChromeSafeBrowsing(ctx) }},
+		{"win-bitlocker-not-enabled", func(ctx context.Context) *MisconfigFinding { return env.checkBitLocker(ctx) }},
 	}
 }
 
@@ -266,4 +267,107 @@ func (e *windowsEnv) checkChromeSafeBrowsing(ctx context.Context) *MisconfigFind
 	return winFinding("win-chrome-safebrowsing-off", "Chrome Safe Browsing is disabled by policy", "low",
 		"browser", "Chrome policy SafeBrowsingProtectionLevel is 0 (no protection)",
 		"Set Chrome policy SafeBrowsingProtectionLevel to 1 (standard) or 2 (enhanced) via Group Policy or registry.")
+}
+
+// --- BitLocker ---------------------------------------------------------------
+
+// bitlockerVolume is one volume from Get-BitLockerVolume.
+type bitlockerVolume struct {
+	mountPoint string
+	// volumeStatus: FullyDecrypted | EncryptionInProgress |
+	// FullyEncrypted | DecryptionInProgress | EncryptionPaused |
+	// DecryptionPaused (Get-BitLockerVolume VolumeStatus enum names).
+	volumeStatus string
+	// protectionStatus: On | Off | Unknown.
+	protectionStatus string
+	// encryptionPercentage is -1 when the value did not parse.
+	encryptionPercentage int
+}
+
+// parseBitLockerVolumes parses the pipe-delimited lines the check's
+// PowerShell command prints, one per volume:
+// "C:|FullyEncrypted|On|100". ok is false when no line parses, so
+// empty or garbled output is unknown, never compliant.
+func parseBitLockerVolumes(out string) ([]bitlockerVolume, bool) {
+	volumes := []bitlockerVolume{}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Split(strings.TrimSpace(line), "|")
+		if len(fields) != 4 || fields[0] == "" || fields[1] == "" || fields[2] == "" {
+			continue
+		}
+		pct, err := strconv.Atoi(strings.TrimSpace(fields[3]))
+		if err != nil {
+			pct = -1
+		}
+		volumes = append(volumes, bitlockerVolume{
+			mountPoint:           strings.TrimSpace(fields[0]),
+			volumeStatus:         strings.TrimSpace(fields[1]),
+			protectionStatus:     strings.TrimSpace(fields[2]),
+			encryptionPercentage: pct,
+		})
+	}
+	return volumes, len(volumes) > 0
+}
+
+// checkBitLocker flags any volume Get-BitLockerVolume reports as not
+// fully encrypted with protection on: fully decrypted, decryption in
+// progress or paused, or encrypted with protection off or suspended
+// (a clear key leaves the data readable). Encryption still in
+// progress is a medium finding until it completes. Detection only:
+// NULL does not enable BitLocker or manage recovery keys, and this
+// check has no deployable setting. When the command cannot run
+// (the BitLocker module is absent on Windows Home, or the agent is
+// not elevated) or its output cannot be parsed, the state is
+// reported as unknown with a "could not be verified" finding, never
+// as compliant.
+func (e *windowsEnv) checkBitLocker(ctx context.Context) *MisconfigFinding {
+	const remediation = "Enable BitLocker on the listed volume(s) via Settings, Group Policy, or your management tool (MBAM, Intune, or similar), and escrow the recovery keys in your existing key-management system (for example Active Directory or Microsoft Entra ID). NULL only detects this state; it does not enable BitLocker or manage recovery keys."
+	out, err := e.run(ctx, "powershell", "-NoProfile", "-Command",
+		`Get-BitLockerVolume | ForEach-Object { "$($_.MountPoint)|$($_.VolumeStatus)|$($_.ProtectionStatus)|$($_.EncryptionPercentage)" }`)
+	if err != nil {
+		return winFinding("win-bitlocker-not-enabled", "BitLocker state could not be verified", "medium",
+			"data-security", "Get-BitLockerVolume could not be run ("+firstLine(err.Error())+"); whether BitLocker is on is unknown, not compliant. The BitLocker PowerShell module is absent on Windows Home and the query requires an elevated agent",
+			"Run Get-BitLockerVolume or manage-bde -status from an elevated shell to confirm the BitLocker state. "+remediation)
+	}
+	volumes, ok := parseBitLockerVolumes(out)
+	if !ok {
+		return winFinding("win-bitlocker-not-enabled", "BitLocker state could not be verified", "medium",
+			"data-security", "Get-BitLockerVolume output could not be parsed; whether BitLocker is on is unknown, not compliant",
+			"Run Get-BitLockerVolume or manage-bde -status from an elevated shell to confirm the BitLocker state. "+remediation)
+	}
+	unprotected := []string{}
+	inProgress := []string{}
+	unknown := []string{}
+	for _, v := range volumes {
+		detail := fmt.Sprintf("%s: VolumeStatus %s, ProtectionStatus %s", v.mountPoint, v.volumeStatus, v.protectionStatus)
+		if v.encryptionPercentage >= 0 {
+			detail += fmt.Sprintf(", %d%% encrypted", v.encryptionPercentage)
+		}
+		switch {
+		case strings.EqualFold(v.volumeStatus, "FullyEncrypted") && strings.EqualFold(v.protectionStatus, "On"):
+			// Encrypted and protected: pass for this volume.
+		case strings.EqualFold(v.volumeStatus, "EncryptionInProgress") && strings.EqualFold(v.protectionStatus, "On"):
+			inProgress = append(inProgress, detail)
+		case strings.EqualFold(v.protectionStatus, "Unknown"):
+			unknown = append(unknown, detail)
+		default:
+			unprotected = append(unprotected, detail)
+		}
+	}
+	if len(unprotected) > 0 {
+		return winFinding("win-bitlocker-not-enabled", "BitLocker is not protecting one or more volumes", "high",
+			"data-security", "Get-BitLockerVolume reports: "+strings.Join(unprotected, "; "),
+			remediation)
+	}
+	if len(inProgress) > 0 {
+		return winFinding("win-bitlocker-not-enabled", "BitLocker encryption is still in progress", "medium",
+			"data-security", "Get-BitLockerVolume reports encryption is not complete: "+strings.Join(inProgress, "; "),
+			"Leave the device powered until BitLocker encryption completes, then rescan. "+remediation)
+	}
+	if len(unknown) > 0 {
+		return winFinding("win-bitlocker-not-enabled", "BitLocker state could not be verified", "medium",
+			"data-security", "Get-BitLockerVolume reports an unknown protection state: "+strings.Join(unknown, "; ")+"; whether BitLocker is protecting the volume is unknown, not compliant",
+			"Run Get-BitLockerVolume or manage-bde -status from an elevated shell to confirm the BitLocker state. "+remediation)
+	}
+	return nil
 }

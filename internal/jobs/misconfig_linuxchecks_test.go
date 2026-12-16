@@ -343,8 +343,8 @@ func TestRunMisconfigScanShape(t *testing.T) {
 	if out.Hostname != "test-host" {
 		t.Fatalf("hostname = %q", out.Hostname)
 	}
-	if out.ChecksRun != 9 {
-		t.Fatalf("expected 9 Linux checks to run, got %d", out.ChecksRun)
+	if out.ChecksRun != 11 {
+		t.Fatalf("expected 11 Linux checks to run, got %d", out.ChecksRun)
 	}
 	if out.Findings == nil {
 		t.Fatal("findings must be a non-nil slice (empty is a valid result)")
@@ -353,5 +353,215 @@ func TestRunMisconfigScanShape(t *testing.T) {
 		if f.CheckID == "" || f.Title == "" || f.Severity == "" || f.Evidence == "" || f.Remediation == "" {
 			t.Fatalf("finding missing required fields: %+v", f)
 		}
+	}
+}
+
+// --- disk encryption (LUKS) --------------------------------------------------
+// Fixture output below is synthetic, shaped like real
+// `lsblk -P -o NAME,PKNAME,TYPE,FSTYPE,MOUNTPOINT` output. It is not
+// a measurement from a real host.
+
+const lsblkCmdKey = "lsblk -P -o NAME,PKNAME,TYPE,FSTYPE,MOUNTPOINT"
+
+const lsblkRootOnLUKS = `NAME="sda" PKNAME="" TYPE="disk" FSTYPE="" MOUNTPOINT=""
+NAME="sda1" PKNAME="sda" TYPE="part" FSTYPE="vfat" MOUNTPOINT="/boot/efi"
+NAME="sda2" PKNAME="sda" TYPE="part" FSTYPE="crypto_LUKS" MOUNTPOINT=""
+NAME="luks-1234" PKNAME="sda2" TYPE="crypt" FSTYPE="LVM2_member" MOUNTPOINT=""
+NAME="vg-root" PKNAME="luks-1234" TYPE="lvm" FSTYPE="ext4" MOUNTPOINT="/"
+`
+
+const lsblkNoLUKS = `NAME="sda" PKNAME="" TYPE="disk" FSTYPE="" MOUNTPOINT=""
+NAME="sda1" PKNAME="sda" TYPE="part" FSTYPE="vfat" MOUNTPOINT="/boot/efi"
+NAME="sda2" PKNAME="sda" TYPE="part" FSTYPE="ext4" MOUNTPOINT="/"
+`
+
+const lsblkLUKSDataOnly = `NAME="sda" PKNAME="" TYPE="disk" FSTYPE="" MOUNTPOINT=""
+NAME="sda2" PKNAME="sda" TYPE="part" FSTYPE="ext4" MOUNTPOINT="/"
+NAME="sdb1" PKNAME="sdb" TYPE="part" FSTYPE="crypto_LUKS" MOUNTPOINT=""
+NAME="data" PKNAME="sdb1" TYPE="crypt" FSTYPE="ext4" MOUNTPOINT="/data"
+`
+
+func TestParseLSBLKPairs(t *testing.T) {
+	devices, ok := parseLSBLKPairs(lsblkRootOnLUKS)
+	if !ok || len(devices) != 5 {
+		t.Fatalf("expected 5 devices, got %+v (ok=%v)", devices, ok)
+	}
+	if devices[2].fstype != "crypto_LUKS" || devices[4].mountpoint != "/" || devices[4].pkname != "luks-1234" {
+		t.Fatalf("bad parsed devices: %+v", devices)
+	}
+	if _, ok := parseLSBLKPairs(""); ok {
+		t.Fatal("expected ok=false for empty output")
+	}
+	if _, ok := parseLSBLKPairs("lsblk: unknown column\n"); ok {
+		t.Fatal("expected ok=false for unparseable output")
+	}
+}
+
+func TestLinuxDiskEncryption(t *testing.T) {
+	// Root on LVM over a crypt target: pass.
+	env := fixtureLinuxEnv(map[string]string{}, map[string]string{
+		"which:lsblk": "",
+		lsblkCmdKey:   lsblkRootOnLUKS,
+	}, nil)
+	if f := env.checkDiskEncryption(context.Background()); f != nil {
+		t.Fatalf("expected no finding for root on LUKS, got %+v", f)
+	}
+	// No LUKS anywhere: high finding with honest limits.
+	env = fixtureLinuxEnv(map[string]string{}, map[string]string{
+		"which:lsblk": "",
+		lsblkCmdKey:   lsblkNoLUKS,
+	}, nil)
+	f := env.checkDiskEncryption(context.Background())
+	if f == nil || f.CheckID != "linux-disk-encryption-not-detected" || f.Severity != "high" {
+		t.Fatalf("expected high no-LUKS finding, got %+v", f)
+	}
+	if !strings.Contains(f.Evidence, "detected no LUKS") || !strings.Contains(f.Evidence, "not assessed") {
+		t.Fatalf("evidence must state what was and was not detected, got %q", f.Evidence)
+	}
+	if !strings.Contains(f.Remediation, "does not enable encryption or manage") {
+		t.Fatalf("remediation must state detection only, got %q", f.Remediation)
+	}
+	if strings.Contains(f.Title+f.Evidence+f.Remediation, "—") {
+		t.Fatalf("finding copy must not contain em dashes: %+v", f)
+	}
+	// LUKS on a data volume but root unencrypted: high finding.
+	env = fixtureLinuxEnv(map[string]string{}, map[string]string{
+		"which:lsblk": "",
+		lsblkCmdKey:   lsblkLUKSDataOnly,
+	}, nil)
+	f = env.checkDiskEncryption(context.Background())
+	if f == nil || f.Severity != "high" || !strings.Contains(f.Title, "Root filesystem") {
+		t.Fatalf("expected high root-not-encrypted finding, got %+v", f)
+	}
+	// lsblk missing: unknown finding, never compliant.
+	env = fixtureLinuxEnv(map[string]string{}, map[string]string{}, nil)
+	f = env.checkDiskEncryption(context.Background())
+	if f == nil || f.Severity != "medium" || !strings.Contains(f.Title, "could not be verified") ||
+		!strings.Contains(f.Evidence, "unknown, not compliant") {
+		t.Fatalf("expected unknown-state finding without lsblk, got %+v", f)
+	}
+	// lsblk fails: unknown finding.
+	env = fixtureLinuxEnv(map[string]string{}, map[string]string{
+		"which:lsblk": "",
+		lsblkCmdKey:   "ERR:exit status 1",
+	}, nil)
+	f = env.checkDiskEncryption(context.Background())
+	if f == nil || !strings.Contains(f.Title, "could not be verified") {
+		t.Fatalf("expected unknown-state finding when lsblk fails, got %+v", f)
+	}
+	// Unparseable output: unknown finding.
+	env = fixtureLinuxEnv(map[string]string{}, map[string]string{
+		"which:lsblk": "",
+		lsblkCmdKey:   "unexpected output\n",
+	}, nil)
+	f = env.checkDiskEncryption(context.Background())
+	if f == nil || !strings.Contains(f.Title, "could not be verified") {
+		t.Fatalf("expected unknown-state finding for unparseable output, got %+v", f)
+	}
+}
+
+// --- USB storage ---------------------------------------------------------------
+// Fixture file contents below are synthetic, shaped like real
+// /proc/modules and modprobe config. They are not measurements from
+// a real host.
+
+const procModulesNoUSB = "ext4 1028096 1 - Live 0x0000000000000000\n" +
+	"usbcore 348160 2 xhci_hcd, Live 0x0000000000000000\n"
+
+const procModulesUSBLoaded = "usb_storage 81920 1 uas, Live 0x0000000000000000\n" +
+	"usbcore 348160 3 usb_storage,xhci_hcd, Live 0x0000000000000000\n"
+
+func TestParseProcModulesLoaded(t *testing.T) {
+	if !parseProcModulesLoaded(procModulesUSBLoaded, "usb_storage") {
+		t.Fatal("expected usb_storage to be reported loaded")
+	}
+	if parseProcModulesLoaded(procModulesNoUSB, "usb_storage") {
+		t.Fatal("usbcore alone must not count as usb_storage loaded")
+	}
+}
+
+func TestParseModprobeUSBStorageRestricted(t *testing.T) {
+	restricted := []string{
+		"blacklist usb-storage\n",
+		"blacklist usb_storage\n",
+		"install usb-storage /bin/false\n",
+		"install usb_storage /bin/true\n",
+	}
+	for _, text := range restricted {
+		if !parseModprobeUSBStorageRestricted(text) {
+			t.Fatalf("expected restriction detected in %q", text)
+		}
+	}
+	unrestricted := []string{
+		"# blacklist usb-storage\n",
+		"options usb-storage quirks=1234:5678\n",
+		"blacklist uas\n",
+		"",
+	}
+	for _, text := range unrestricted {
+		if parseModprobeUSBStorageRestricted(text) {
+			t.Fatalf("expected no restriction in %q", text)
+		}
+	}
+}
+
+func TestLinuxUSBStorage(t *testing.T) {
+	// Restricted and not loaded: pass.
+	env := fixtureLinuxEnv(map[string]string{
+		"/proc/modules":                  procModulesNoUSB,
+		"/etc/modprobe.d/usb.conf":       "install usb-storage /bin/false\n",
+		"/etc/modprobe.d/blacklist.conf": "blacklist firewire-core\n",
+	}, map[string]string{}, nil)
+	if f := env.checkUSBStorage(context.Background()); f != nil {
+		t.Fatalf("expected no finding when restricted and not loaded, got %+v", f)
+	}
+	// Not loaded but no restriction: medium finding (can load on insert).
+	env = fixtureLinuxEnv(map[string]string{
+		"/proc/modules": procModulesNoUSB,
+	}, map[string]string{}, nil)
+	f := env.checkUSBStorage(context.Background())
+	if f == nil || f.CheckID != "linux-usb-storage-enabled" || f.Severity != "medium" {
+		t.Fatalf("expected medium USB finding, got %+v", f)
+	}
+	if !strings.Contains(f.Evidence, "not currently loaded") || !strings.Contains(f.Evidence, "can load") {
+		t.Fatalf("evidence must state the actual detected state, got %q", f.Evidence)
+	}
+	if !strings.Contains(f.Remediation, "does not restrict USB devices") {
+		t.Fatalf("remediation must state detection only, got %q", f.Remediation)
+	}
+	if strings.Contains(f.Title+f.Evidence+f.Remediation, "—") {
+		t.Fatalf("finding copy must not contain em dashes: %+v", f)
+	}
+	// Loaded, even with a blacklist present: medium finding.
+	env = fixtureLinuxEnv(map[string]string{
+		"/proc/modules":            procModulesUSBLoaded,
+		"/etc/modprobe.d/usb.conf": "blacklist usb-storage\n",
+	}, map[string]string{}, nil)
+	f = env.checkUSBStorage(context.Background())
+	if f == nil || f.Severity != "medium" || !strings.Contains(f.Evidence, "loaded") {
+		t.Fatalf("expected medium loaded-driver finding, got %+v", f)
+	}
+	// Built into the kernel (/sys/module present, not in
+	// /proc/modules): medium finding even with a blacklist.
+	env = fixtureLinuxEnv(map[string]string{
+		"/proc/modules":            procModulesNoUSB,
+		"/etc/modprobe.d/usb.conf": "blacklist usb-storage\n",
+	}, map[string]string{}, nil)
+	env.stat = func(path string) (os.FileInfo, error) {
+		if path == "/sys/module/usb_storage" {
+			return fakeFileInfo{mode: os.ModeDir | 0o555}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	f = env.checkUSBStorage(context.Background())
+	if f == nil || f.Severity != "medium" || !strings.Contains(f.Title, "built into the kernel") {
+		t.Fatalf("expected medium built-in finding, got %+v", f)
+	}
+	// /proc/modules unreadable: unknown finding, never compliant.
+	env = fixtureLinuxEnv(map[string]string{}, map[string]string{}, nil)
+	f = env.checkUSBStorage(context.Background())
+	if f == nil || f.Severity != "low" || !strings.Contains(f.Title, "could not be verified") ||
+		!strings.Contains(f.Evidence, "unknown, not compliant") {
+		t.Fatalf("expected unknown-state finding without /proc/modules, got %+v", f)
 	}
 }
