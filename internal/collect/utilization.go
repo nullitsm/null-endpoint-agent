@@ -39,8 +39,19 @@ type UtilizationSample struct {
 	DiskTotalMB       *uint64   `json:"disk_total_mb,omitempty"`
 	DiskFreeMB        *uint64   `json:"disk_free_mb,omitempty"`
 	SampleWindowMS    *int      `json:"sample_window_ms,omitempty"`
-	Source            string    `json:"source,omitempty"`
-	Unsupported       []string  `json:"unsupported,omitempty"`
+	// Battery (candidate 11): BatteryPresent is a pointer because
+	// "not reported" (older agent, or battery measurement failed
+	// and is named in Unsupported) differs from "platform reports
+	// no battery" (false). Percent/state/health/cycles are set
+	// only when genuinely measured; health only when the platform
+	// reports full-charge and design capacity. See battery.go.
+	BatteryPresent       *bool    `json:"battery_present,omitempty"`
+	BatteryPercent       *float64 `json:"battery_percent,omitempty"`
+	BatteryState         string   `json:"battery_state,omitempty"`
+	BatteryHealthPercent *float64 `json:"battery_health_percent,omitempty"`
+	BatteryCycleCount    *int     `json:"battery_cycle_count,omitempty"`
+	Source               string   `json:"source,omitempty"`
+	Unsupported          []string `json:"unsupported,omitempty"`
 }
 
 // SampleUtilization measures what this platform can genuinely
@@ -80,7 +91,20 @@ func SampleUtilization() *UtilizationSample {
 	} else {
 		sample.Unsupported = append(sample.Unsupported, "disk")
 	}
-	if sample.CPUPercent == nil && sample.MemoryPercent == nil && sample.DiskPercent == nil {
+	if reading, ok := batteryReading(); ok {
+		present := reading.Present
+		sample.BatteryPresent = &present
+		if reading.Present {
+			sample.BatteryPercent = reading.Percent
+			sample.BatteryState = reading.State
+			sample.BatteryHealthPercent = reading.HealthPercent
+			sample.BatteryCycleCount = reading.CycleCount
+		}
+	} else {
+		sample.Unsupported = append(sample.Unsupported, "battery")
+	}
+	if sample.CPUPercent == nil && sample.MemoryPercent == nil && sample.DiskPercent == nil &&
+		sample.BatteryPercent == nil {
 		return nil
 	}
 	return sample
