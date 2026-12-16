@@ -63,6 +63,15 @@ lists, never through a shell.
   v0.1.0 reports **no CVE findings**: distro package versions carry
   backported fixes an upstream version comparison cannot see, so
   mapping a version to a CVE would fabricate findings on patched hosts.
+- **misconfig_scan**: real, local, read-only configuration checks
+  (Linux and Windows check lists in
+  [`docs/MISCONFIG_CHECKS.md`](docs/MISCONFIG_CHECKS.md)). Each
+  misconfiguration is reported as a finding with a stable check id,
+  severity, evidence, and remediation; the scan changes nothing on
+  the host. Output
+  `{"hostname", "os", "scanned_at", "checks_run", "findings": [{check_id, title, severity, category, os_family, evidence, remediation}], "note"?}`.
+  An empty findings list is an honest result, and an OS with no
+  checks reports that in `note` with no findings.
 - **inventory_refresh**: re-collects and re-submits inventory.
 - **restart / shutdown**: queue the OS restart/shutdown. They require
   the `--allow-power-actions` flag; without it the job is `rejected`,
@@ -108,7 +117,7 @@ export PATH=$HOME/workspace/go1.23.4/bin:$PATH
 cd ~/workspace/null-endpoint-agent
 
 go vet ./...
-go test ./...            # 52 tests, all against a local mock HTTP server
+go test ./...            # 108 tests, all against a local mock HTTP server
 
 # Linux (runs here)
 go build -o null-agent-linux-amd64 .
