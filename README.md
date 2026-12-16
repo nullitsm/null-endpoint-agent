@@ -16,7 +16,7 @@ scan result is a valid honest result. NULL branding only, never NEXUS.
 |---|---|
 | Enroll | `POST /api/v1/agents/enroll` with a one-time token; stores the returned `device_token` in `credentials.json` (0600), never in logs or config |
 | Auth | Every agent call sends `X-Device-Id` + `X-Device-Token`. No user Bearer token. A 401 means revoked: the agent stops and prints `unenrolled` (exit code 3) |
-| Heartbeat | `POST .../heartbeat` at start and every 30 minutes; response `pending_jobs` drives job polling. Carries an optional DEX-lite utilization sample (CPU, memory, fullest disk percent) measured at heartbeat time: Linux from `/proc/stat` over 250ms and `/proc/meminfo`, macOS from the second `top -l 2` sample and a documented vm_stat approximation, Windows from CIM `LoadPercentage` (instantaneous) and operating-system memory. A metric that cannot be measured is omitted and named in `unsupported`, never sent as zero; when nothing can be measured the heartbeat carries no sample. Point samples on a 30-minute cadence, not a live feed |
+| Heartbeat | `POST .../heartbeat` at start and every 30 minutes; response `pending_jobs` drives job polling. Carries an optional DEX-lite utilization sample (CPU, memory, fullest disk percent, and battery) measured at heartbeat time: Linux from `/proc/stat` over 250ms and `/proc/meminfo`, macOS from the second `top -l 2` sample and a documented vm_stat approximation, Windows from CIM `LoadPercentage` (instantaneous) and operating-system memory. Battery: macOS `pmset -g batt` plus `ioreg` health/cycles when reported, Linux `/sys/class/power_supply/BAT*`, Windows CIM `Win32_Battery`; a platform reporting no battery sends `battery_present: false`, never 0 percent, and health is sent only when the platform reports full-charge and design capacity. A metric that cannot be measured is omitted and named in `unsupported`, never sent as zero; when nothing can be measured the heartbeat carries no sample. Point samples on a 30-minute cadence, not a live feed |
 | Inventory | `POST .../inventory` on enrollment, on start, and at most hourly. Exactly the six sections the backend accepts (`collected_at`, `os`, `hardware`, `network`, `software`, `services`); anything else is rejected server-side |
 | Jobs | `GET .../jobs/next` after each heartbeat; results via `POST .../jobs/{job_id}/result` with `succeeded` / `failed` / `rejected` |
 | Updates | `GET /api/v1/agents/updates/check`; a download is SHA-256 verified (and signature-verified when a signature is present) before anything is installed. Nothing is installed unless offered through this endpoint. The backend currently always reports no update (no artifact storage) |
@@ -64,14 +64,17 @@ lists, never through a shell.
   backported fixes an upstream version comparison cannot see, so
   mapping a version to a CVE would fabricate findings on patched hosts.
 - **misconfig_scan**: real, local, read-only configuration checks
-  (Linux and Windows check lists in
+  (Linux, Windows, and macOS check lists in
   [`docs/MISCONFIG_CHECKS.md`](docs/MISCONFIG_CHECKS.md)). Each
   misconfiguration is reported as a finding with a stable check id,
   severity, evidence, and remediation; the scan changes nothing on
   the host. Output
   `{"hostname", "os", "scanned_at", "checks_run", "findings": [{check_id, title, severity, category, os_family, evidence, remediation}], "note"?}`.
   An empty findings list is an honest result, and an OS with no
-  checks reports that in `note` with no findings.
+  checks reports that in `note` with no findings. Encryption and
+  USB posture checks are detection only: NULL enables nothing,
+  manages no keys, and restricts no devices; a check that cannot
+  run reports unknown, not compliant.
 - **inventory_refresh**: re-collects and re-submits inventory.
 - **restart / shutdown**: queue the OS restart/shutdown. They require
   the `--allow-power-actions` flag; without it the job is `rejected`,
@@ -117,7 +120,7 @@ export PATH=$HOME/workspace/go1.23.4/bin:$PATH
 cd ~/workspace/null-endpoint-agent
 
 go vet ./...
-go test ./...            # 108 tests, all against a local mock HTTP server
+go test ./...            # 123 tests, all against a local mock HTTP server
 
 # Linux (runs here)
 go build -o null-agent-linux-amd64 .
