@@ -248,6 +248,15 @@ func (c *Client) SubmitInventory(ctx context.Context, deviceID, deviceToken stri
 	return c.do(ctx, http.MethodPost, path, deviceID, deviceToken, inv, nil)
 }
 
+// SubmitEDRBatch posts one observe-only EDR telemetry batch
+// (Phase 1). The payload is the edr.Batch shape; the backend strict
+// schema rejects unknown fields, so no command line, username, file
+// content, or payload can ride along.
+func (c *Client) SubmitEDRBatch(ctx context.Context, deviceID, deviceToken string, batch interface{}) error {
+	path := fmt.Sprintf("/api/v1/agents/%s/edr/events", deviceID)
+	return c.do(ctx, http.MethodPost, path, deviceID, deviceToken, batch, nil)
+}
+
 // NextJob polls for the next pending job (§9.5).
 func (c *Client) NextJob(ctx context.Context, deviceID, deviceToken string) (*Job, error) {
 	var out NextJobResponse
