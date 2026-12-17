@@ -31,6 +31,7 @@ const usage = `null-agent: NULL ITSM endpoint agent (version %s)
 Usage:
   null-agent enroll --server <url> --token <enrollment-token>
   null-agent run [--server <url>] [--once] [--allow-power-actions] [--allow-self-update]
+                 [--edr-test-folder <dir>] [--no-edr]
   null-agent version
 
 Global flags:
@@ -42,6 +43,14 @@ Global flags:
 Enrollment token can also come from $NULL_AGENT_ENROLLMENT_TOKEN.
 The device token returned at enrollment is stored in credentials.json
 (0600) and is never printed or logged.
+
+EDR Phase 1 observe-only telemetry runs with the agent: process and
+network snapshot diffs every 15 seconds, scoped file metadata for
+Downloads plus the optional --edr-test-folder, batch upload every 60
+seconds. No command lines, usernames, file contents, or payloads are
+collected, and nothing is killed, quarantined, or isolated. Disable
+with --no-edr (or $NULL_AGENT_EDR=off). Test folder can also come
+from $NULL_AGENT_EDR_TEST_FOLDER.
 
 Job allowlist: patch_scan, inventory_refresh, config_apply, patch_deploy,
 app_deploy, app_uninstall, diagnostics, vuln_scan, misconfig_scan, restart, shutdown. Anything else is rejected, never executed.
@@ -154,6 +163,8 @@ func cmdRun(args []string) int {
 	allowPower := fs.Bool("allow-power-actions", false, "allow restart/shutdown jobs (off by default)")
 	allowSelfUpdate := fs.Bool("allow-self-update", false, "install verified updates offered by the server")
 	configDir := fs.String("config-dir", config.DefaultDir(), "config/credential directory")
+	edrTestFolder := fs.String("edr-test-folder", "", "validation watched folder for EDR file telemetry (beside Downloads)")
+	noEDR := fs.Bool("no-edr", false, "disable observe-only EDR telemetry")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -172,6 +183,10 @@ func cmdRun(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "run: %v\n", err)
 		return 1
+	}
+	runner.EDRTestFolder = firstNonEmpty(*edrTestFolder, os.Getenv("NULL_AGENT_EDR_TEST_FOLDER"))
+	if *noEDR || os.Getenv("NULL_AGENT_EDR") == "off" {
+		runner.EDREnabled = false
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

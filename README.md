@@ -21,6 +21,49 @@ scan result is a valid honest result. NULL branding only, never NEXUS.
 | Jobs | `GET .../jobs/next` after each heartbeat; results via `POST .../jobs/{job_id}/result` with `succeeded` / `failed` / `rejected` |
 | Updates | `GET /api/v1/agents/updates/check`; a download is SHA-256 verified (and signature-verified when a signature is present) before anything is installed. Nothing is installed unless offered through this endpoint. The backend reports an update only when a newer active release with a stored, signed artifact exists for the agent OS and arch; otherwise it reports no update |
 
+## EDR Phase 1 observe-only telemetry
+
+Approved Dec 17, 2026. The agent runs a telemetry loop independent
+of the 30-minute heartbeat: process and network snapshot diffs
+every 15 seconds, scoped file metadata polling for Downloads plus
+an optional validation test folder (`--edr-test-folder <dir>` or
+`$NULL_AGENT_EDR_TEST_FOLDER`), batch upload every 60 seconds or at
+200 queued events, batches capped at 500. Events spool locally in
+`<config-dir>/edr/` (0700 directory, 0600 files, 5 MiB and 10000
+event caps) with persisted sequence numbers and collector instance
+id; when the cap forces old events out, a `collector_gap` event
+with the dropped count and sequence range is emitted before the
+next upload. Upload failures keep events spooled with exponential
+backoff capped at five minutes; event ids and sequences are stable
+so backend retries dedupe. Disable with `--no-edr` or
+`$NULL_AGENT_EDR=off`. `run --once` also performs one collect and
+upload pass for validation.
+
+Privacy defaults are structural: no command lines, usernames, file
+contents, keystrokes, screenshots, browser history, DNS contents,
+or network payloads are collected, and the event schema has no
+field for them. Executable paths and remote addresses are
+collected; backend reads need `edr:read` and are audited. Newly
+observed executables are SHA-256 hashed when readable, with signer
+status on macOS via `codesign`; baseline snapshot hashing is
+limited to user-writable paths to bound startup cost, and every
+unhashed event states the reason. Watched-folder executable and
+script files are hashed locally; contents never upload.
+
+Observe only: the collector never kills a process, quarantines a
+file, isolates the endpoint, or claims prevention, antivirus
+protection, or a clean verdict. Snapshot polling can miss
+short-lived processes and connections, and directory polling can
+miss file changes between polls; both limits are labelled in the
+backend and UI.
+
+Platform validation: Linux is validated live against the local
+backend. macOS is cross-compiled and fixture-tested; real Mac
+validation is pending Miah running it on her MacBook Air, and no
+claim is made until then. Windows collectors are parser
+fixture-tested and labelled unverified until they run on a real
+Windows endpoint. No Apple entitlement, sudo, or driver is used.
+
 ## Job allowlist (hard rule)
 
 Only these types ever execute: `patch_scan`, `inventory_refresh`,
@@ -176,6 +219,9 @@ other host is refused.
 - `internal/update/`: SHA-256 + Ed25519 signature verification,
   verified install
 - `internal/agent/`: run loop (heartbeat / inventory / jobs / updates)
+- `internal/edr/`: observe-only EDR telemetry collector, spool, and
+  platform snapshot collectors (Linux live, macOS and Windows
+  fixture-tested, real-hardware validation pending as labelled)
 
 ## Status / not yet done
 
