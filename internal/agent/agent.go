@@ -16,6 +16,7 @@ import (
 	"github.com/nullitsm/null-endpoint-agent/internal/client"
 	"github.com/nullitsm/null-endpoint-agent/internal/collect"
 	"github.com/nullitsm/null-endpoint-agent/internal/config"
+	"github.com/nullitsm/null-endpoint-agent/internal/edr"
 	"github.com/nullitsm/null-endpoint-agent/internal/jobs"
 	"github.com/nullitsm/null-endpoint-agent/internal/update"
 )
@@ -30,10 +31,16 @@ var ErrUpdated = errors.New("agent updated: restart to run the new version")
 
 // Runner holds the agent's runtime state.
 type Runner struct {
-	Client           *client.Client
-	ConfigDir        string
-	AllowPower       bool
-	AllowSelfUpdate  bool
+	Client          *client.Client
+	ConfigDir       string
+	AllowPower      bool
+	AllowSelfUpdate bool
+	// EDR Phase 1 observe-only telemetry. On by default; the loop is
+	// independent of the 30-minute heartbeat. EDRTestFolder is the
+	// optional validation watched folder beside Downloads.
+	EDREnabled    bool
+	EDRTestFolder string
+
 	HeartbeatEvery   time.Duration // default 30m
 	InventoryEvery   time.Duration // default 1h
 	UpdateCheckEvery time.Duration // default 24h
@@ -60,6 +67,7 @@ func New(client *client.Client, configDir string, allowPower, allowSelfUpdate bo
 		ConfigDir:        configDir,
 		AllowPower:       allowPower,
 		AllowSelfUpdate:  allowSelfUpdate,
+		EDREnabled:       true,
 		HeartbeatEvery:   30 * time.Minute,
 		InventoryEvery:   time.Hour,
 		UpdateCheckEvery: 24 * time.Hour,
@@ -77,6 +85,30 @@ func (r *Runner) DeviceID() string { return r.cfg.DeviceID }
 // inventory at start and at most hourly; jobs polled after each
 // heartbeat.
 func (r *Runner) Run(ctx context.Context) error {
+	edrCtx, stopEDR := context.WithCancel(ctx)
+	edrDone := make(chan struct{})
+	if r.EDREnabled {
+		go func() {
+			defer close(edrDone)
+			if err := r.runEDR(edrCtx); err != nil {
+				r.logf("edr telemetry stopped: %v", err)
+			}
+		}()
+		// On shutdown, wait for the telemetry loop to emit
+		// collector_stopped and attempt a final upload instead of
+		// exiting under it and stranding spooled events.
+		defer func() {
+			stopEDR()
+			select {
+			case <-edrDone:
+			case <-time.After(15 * time.Second):
+				r.logf("edr telemetry did not stop within 15s; events stay spooled")
+			}
+		}()
+	} else {
+		close(edrDone)
+		defer stopEDR()
+	}
 	if err := r.cycle(ctx, true); err != nil {
 		return err
 	}
@@ -95,9 +127,59 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 }
 
-// RunOnce performs a single heartbeat + inventory + job-poll cycle.
+// RunOnce performs a single heartbeat + inventory + job-poll cycle,
+// plus one EDR collect and upload so validation can run a single
+// pass without waiting for the telemetry intervals.
 func (r *Runner) RunOnce(ctx context.Context) error {
-	return r.cycle(ctx, true)
+	if err := r.cycle(ctx, true); err != nil {
+		return err
+	}
+	if r.EDREnabled {
+		collector, err := r.newEDRCollector()
+		if err != nil {
+			return fmt.Errorf("edr collector: %w", err)
+		}
+		if err := collector.CollectOnce(); err != nil {
+			r.logf("edr collect: %v", err)
+		}
+		if err := collector.UploadOnce(ctx); err != nil {
+			if errors.Is(err, edr.ErrUnauthorized) {
+				return ErrUnenrolled
+			}
+			r.logf("edr upload: %v (events stay spooled)", err)
+		}
+	}
+	return nil
+}
+
+func (r *Runner) newEDRCollector() (*edr.Collector, error) {
+	uploader := func(ctx context.Context, batch edr.Batch) error {
+		err := r.Client.SubmitEDRBatch(ctx, r.cfg.DeviceID, r.creds.DeviceToken, batch)
+		if errors.Is(err, client.ErrUnauthorized) {
+			return edr.ErrUnauthorized
+		}
+		return err
+	}
+	return edr.New(r.ConfigDir, edr.Options{
+		AgentVersion:   config.Version,
+		WatchedFolders: edr.DefaultWatchedFolders(r.EDRTestFolder),
+		Logf:           r.logf,
+	}, uploader)
+}
+
+func (r *Runner) runEDR(ctx context.Context) error {
+	collector, err := r.newEDRCollector()
+	if err != nil {
+		return err
+	}
+	r.logf("edr observe-only telemetry starting (15s collect, 60s upload)")
+	if err := collector.Run(ctx); err != nil {
+		if errors.Is(err, edr.ErrUnauthorized) {
+			return ErrUnenrolled
+		}
+		return err
+	}
+	return nil
 }
 
 // cycle is one heartbeat + inventory (when due) + job poll + update
